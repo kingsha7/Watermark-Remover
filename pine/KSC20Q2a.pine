@@ -1,0 +1,2689 @@
+//@version=6
+// King Sweep Confluence v20Q.2a | CE10116 routing fix for Q.2
+// Scalp and A+ have separate model positions. The selected mode owns chart output.
+// Gross, overlapping model outcomes. Entry at a confirmed close. Stops change for the next bar.
+indicator("King Sweep Confluence v20Q.2a", shorttitle = "KSC20Q.2a", overlay = true, max_boxes_count = 500, max_labels_count = 500, max_lines_count = 500, calc_bars_count = 0)
+var int qFirst = time
+var int qBars = 0
+var int qLast = na
+if barstate.isconfirmed
+    qBars += 1
+    qLast := time_close
+grpQ = "Q.2a | Modes and trade management"
+qProfile = input.string("Scalp", "Mode", options = ["Scalp", "A+"], group = grpQ, tooltip = "Both modes run. This selects trade labels, alerts and detailed rows.")
+qPick = qProfile == "Scalp" ? 0 : 1
+qMode = input.string("Control", "Entry filter (Scalp)", options = ["Control", "Balanced", "Location only", "CDX-style"], group = grpQ)
+qAFilter = input.string("Balanced", "A+ filter (at least 3 confluences)", options = ["Balanced", "Location only"], group = grpQ)
+qRoom = input.string("Major only", "Final room test", options = ["Q all", "Major only", "Model only"], group = grpQ, tooltip = "Both modes. Major only ignores small local pools and gaps at the final R test. Upstream model gates still apply.")
+exTr = input.string("Structure (HH/HL)", "Runner exit", options = ["Structure (HH/HL)", "5m HL/LH", "15m HL/LH", "5m (holds the move)", "1m (tighter)", "Opposite signal (CDX swing hold)"], group = grpQ, tooltip = "HL/LH uses confirmed swing pairs after TP1. The older 5m setting uses a rolling two-bar extreme.")
+qLeg = input.int(2, "HL/LH bars per side", minval = 1, maxval = 8, group = grpQ)
+qIsolate = input.bool(false, "Also isolate the selected legacy runner trail", group = grpQ, tooltip = "At TP1 protect at entry or better, then omit competing chart BE, candle/bias, wick and flip rules. Always active for 5m and 15m HL/LH.")
+qHTF = exTr == "5m HL/LH" or exTr == "15m HL/LH"
+qClean = qHTF or qIsolate
+qGuard = input.string("Off", "Pre-TP1 protection on a +0.50R touch", options = ["Off", "Half risk", "Break-even"], group = grpQ, tooltip = "A completed bar touching +0.50R can tighten the stop to -0.50R or entry, starting next bar. Does not take profit.")
+qHold = input.bool(false, "Pause automatic chart trails before TP1", group = grpQ, tooltip = "Pauses pre-target chart structure, BOS break-even and candle/bias. The optional half-R and close protections stay active.")
+qSkipZR = input.bool(false, "Scalp only | skip ZONE inside a range", group = grpQ, tooltip = "Optional entry experiment. Counted under Risk/range. Uses the existing Gaussian range definition.")
+qClock = input.int(0, "Scored time stop before TP1 (chart bars, 0 off)", options = [0, 10, 30, 60], group = grpQ)
+qRunClock = input.int(0, "Runner time stop from TP1 (chart bars, 0 off)", options = [0, 10, 30, 60], group = grpQ)
+timeStopBars = input.int(10, "Legacy ENGINE only, bars before its target (0 off)", minval = 0, group = grpQ)
+qSmall = input.bool(false, "Compact scoreboard text", group = grpQ)
+
+pro = input.bool(true, "PRO VIEW: clean chart - only brain-approved LONG / SHORT trades + today's scoreboard", group = "Display")
+mini = pro or input.bool(true, "MINIMAL CHART: only signals, entry zone, day high/low, session opens, liquidity target + panel", group = "Display")
+
+// ───────── Inputs ─────────
+grpT = "Trend"
+fastLen = input.int(20, "Fast EMA", group = grpT)
+slowLen = input.int(50, "Slow EMA", group = grpT)
+
+grpS = "Signals"
+swingLen      = input.int(20, "Swing high/low lookback (bars)", group = grpS)
+sweepLookback = input.int(3, "Sweep must be within N bars", minval = 0, group = grpS)
+shortMinScore = input.int(6, "Min score for SHORTS (out of 6)", minval = 0, maxval = 6, group = grpS)
+longMinScore  = input.int(6, "Min score for LONGS (out of 6)", minval = 0, maxval = 6, group = grpS, tooltip = "6 = A+ only.")
+allowLongs    = input.bool(true, "Allow longs", group = grpS)
+
+grpB = "Break of structure"
+useBos      = input.bool(true, "Require BOS with a strong candle", group = grpB, tooltip = "On: sweep, then a strong candle closes through the last swing. Off: sweep, then EMA reclaim (v2 trigger).")
+pivotLen    = input.int(3, "Swing strength (bars each side)", minval = 1, group = grpB)
+bosWindow   = input.int(15, "BOS must come within N bars of the sweep", minval = 1, group = grpB)
+minBodyPct  = input.float(0.6, "Strong candle: min body % of range", minval = 0, maxval = 1, step = 0.05, group = grpB)
+minRangeAtr = input.float(1.2, "Strong candle: min range x ATR", minval = 0, step = 0.1, group = grpB)
+
+grpF = "FVG + fib continuation"
+showFvg     = input.bool(true, "Show fair value gaps", group = grpF) and not mini
+fvgMinAtr   = input.float(0.15, "Min FVG size x ATR", minval = 0, step = 0.05, group = grpF)
+fvgExtend   = input.int(30, "FVG box length (bars)", minval = 1, group = grpF)
+twoFvgBars  = input.int(5, "2FVG: two same-side FVGs within N bars", minval = 1, group = grpF)
+useCont     = input.bool(true, "Continuation entries (fib pullback after BOS)", group = grpF)
+needFvg     = input.bool(true, "Continuation needs FVG inside fib zone", group = grpF)
+fibA        = input.float(0.5, "Fib zone start", step = 0.001, group = grpF)
+fibD        = input.float(0.786, "Fib zone end", step = 0.001, group = grpF)
+fibX1       = input.float(-0.27, "Extension target 1", step = 0.01, group = grpF)
+
+grpO = "NY open + displacement"
+pmSess        = input.session("0800-0930", "Pre-market range", group = grpO)
+onSess        = input.session("1800-0930", "Overnight range", group = grpO)
+killSess      = input.session("0930-1000", "NY open killzone", group = grpO)
+useKill       = input.bool(true, "Killzone entries (dip under range, strong reclaim)", group = grpO)
+killSweepBars = input.int(5, "Killzone: dip within N bars", minval = 1, group = grpO)
+killMinScore  = input.int(5, "Killzone min score (out of 6)", minval = 0, maxval = 6, group = grpO)
+useDisp       = input.bool(true, "Displacement entries (2FVG + BOS, limit at FVG)", group = grpO)
+dispWindow    = input.int(10, "Displacement: limit order valid for N bars", minval = 1, group = grpO)
+
+grpOB = "Order blocks"
+obLookback = input.int(10, "Order block: search N bars before the BOS", minval = 1, maxval = 50, group = grpOB)
+requireOb  = input.bool(false, "Require price to be at the order block", group = grpOB)
+showAllOb  = input.bool(false, "Show every order block (busier chart)", group = grpOB)
+
+grpNF = "Don't fade a drive"
+useNoFade  = input.bool(true, "Block reversal / killzone trades against a fresh 2FVG", group = grpNF)
+noFadeBars = input.int(30, "Fresh = 2FVG within the last N bars", minval = 1, group = grpNF)
+
+grpRV = "Reversal grading"
+revRsiLo   = input.int(30, "Reversal long: RSI was below", group = grpRV)
+revRsiHi   = input.int(70, "Reversal short: RSI was above", group = grpRV)
+revObAtr   = input.float(1.5, "Order block within N x ATR of the sweep", step = 0.5, group = grpRV)
+revUseBias = input.bool(false, "Reversals must agree with the 4h bias", group = grpRV)
+grpSN = "Sniper mode"
+useSniper     = input.bool(true, "Sniper mode: only first pullback into the 2FVG after sweep + BOS", group = grpSN)
+sniperMinRR   = input.float(2.0, "Min reward:risk to the -0.27 extension (liquidity past the leg)", step = 0.5, group = grpSN)
+sniperMinScore = input.int(5, "Min grade (5 = A, 6 = A+)", minval = 1, maxval = 6, group = grpSN)
+useTrendLegs  = input.bool(true, "Also take mid-trend legs (BOS without a sweep) - labeled TREND", group = grpSN)
+grpCF = "Conflict filter"
+useConflict  = input.bool(true, "Skip a trade if an opposite A/A+ setup printed recently", group = grpCF)
+conflictBars = input.int(15, "Look-back (bars)", minval = 1, group = grpCF)
+conflictMin  = input.int(5, "Opposite setup grade that counts (5 = A, 6 = A+)", minval = 1, maxval = 6, group = grpCF)
+
+grpC = "Display"
+cleanMode = input.bool(true, "Clean chart (signals, key fibs, 2FVG only)", group = grpC)
+panelPos = input.string("Bottom right", "Panel position", options = ["Top right", "Bottom right", "Bottom left", "Top left", "Middle right"], group = grpC)
+lvlDay  = input.bool(true, "Mark today's high / low", group = grpC)
+grpDL = "Bias + draw on liquidity"
+dolOn   = input.bool(true, "Bias + draw-on-liquidity engine", group = grpDL)
+dolMax  = input.int(12, "Track last N pools / gaps each side", minval = 3, maxval = 40, group = grpDL)
+eqTol   = input.float(0.15, "Equal highs / lows tolerance (x ATR)", step = 0.05, group = grpDL)
+grpWF = "Win-rate filters (off = no change)"
+fRoom    = input.bool(true, "Room gate: skip if opposing liquidity / gap is closer than", inline = "wf1", group = grpWF)
+fRoomR   = input.float(1.0, "R min", step = 0.25, inline = "wf1", group = grpWF)
+fPD      = input.bool(false, "Premium/discount: longs below 0.5, shorts above", group = grpWF)
+fSweep   = input.bool(false, "Swept pool: a tracked low/high was taken in last", inline = "wf3", group = grpWF)
+fSweepW  = input.int(30, "bars", minval = 1, inline = "wf3", group = grpWF)
+fBias    = input.bool(true, "Bias gate: only trades that agree with BULL/BEAR bias", group = grpWF)
+fBiasNA  = input.bool(false, "Bias (loose): just not against the bias", group = grpWF)
+fTime    = input.bool(false, "Time: 08:30-11:00 and 13:30-15:30 ET only", group = grpWF)
+grpEN = "Confluence engine"
+engMin   = input.int(0, "Engine: minimum score to take a trade (0 = gates only)", minval = 0, maxval = 17, group = grpEN)
+apMin    = input.int(10, "Engine: A+ tier at score >=", minval = 1, maxval = 17, group = grpEN)
+apDol    = input.bool(true, "A+ runners: hold at break-even until the draw on liquidity is hit, then trail", group = grpEN)
+cisdOn   = input.bool(true, "Show CISD / CHoCH marks", group = grpWF) and not mini
+
+grpD = "Daily discipline"
+maxTrades = input.int(99, "Max trades per session when locks enabled", minval = 1, group = grpD)
+lockLosses = input.int(99, "Lock after N losses when enabled", minval = 1, group = grpD)
+fwdTest = input.bool(false, "Show locked signals outside the scoreboard", group = grpD)
+sesLock = input.bool(false, "Enable session count and loss locks, including legacy engine", group = grpD)
+minTgt = input.float(0, "Extra minimum room in points (0 = off)", minval = 0, group = grpD)
+minConf = input.int(3, "Min shared score out of 17 (CDX-style floor is 3)", minval = 0, maxval = 17, group = grpD)
+rngMode = input.string("Scalps and breaks", "Range mode (price inside the Gaussian channel): Scalps and breaks = quick edge trades with an aggressive trail plus breakout trades, Break only = wait for the range to break, Off", options = ["Scalps and breaks", "Break only", "Off"], group = grpD)
+cfConf  = input.int(6, "Confluences needed when a setup conflicts with the bias or the bias is mixed", minval = 0, maxval = 17, group = grpD)
+zOn    = input.bool(true, "Key-level zone: price touched a prior-day / session / swing / day level in the last 3 bars and closed back off it", group = grpD)
+zAway = input.int(7, "Balanced minimum confluences away from OB and levels", minval = 0, maxval = 17, group = grpD)
+zStp   = input.bool(true, "At a key level, put the stop just past the level wick instead of the swing", group = grpD)
+biasOn = input.bool(true, "Use higher-timeframe EMA bias for conflict grading and trail", group = grpD)
+newsBias = input.string("Off", "News bias (set before the session; only used when daily and 4H disagree)", options = ["Off", "Bullish", "Bearish"], group = grpD)
+showMdl = input.bool(true, "Per-model results and entry diagnostics", group = grpC)
+beKey         = input.bool(true, "Break-even only after a key level breaks: stop goes to entry on a break of structure in the trade direction, otherwise the trade keeps its full risk", group = grpD)
+candTr        = input.bool(true, "Candle trail: once the trade is up the R below, trail the stop to the previous 1m candle low (long) / high (short), only ever tightening", group = grpD)
+candR         = input.float(1.0, "Candle trail starts once the trade has run this many R", minval = 0.0, step = 0.25, group = grpD)
+reEntry       = input.bool(true, "Allow re-entries on the same leg (2nd, 3rd pullback)", group = grpSN)
+holdMode      = input.bool(true, "Hold runners: after TP1, trail under swing structure (wider)", group = grpSN)
+runnerTrail   = input.int(20, "Runner trail: swing low/high of last N bars", minval = 3, group = grpSN)
+useTD         = input.bool(true, "Trend-day module: shallow pullbacks, BOS retests, NY open (adds to Sniper)", group = grpSN)
+grpGX = "GEX levels (paste from gex-levels.com, NQ prices)"
+gexOn     = input.bool(false, "Use GEX levels", group = grpGX)
+gCallWall = input.float(0, "Call wall", group = grpGX, tooltip = "0 = off. gex-levels.com already quotes NQ prices, which match MNQ.")
+gPutWall  = input.float(0, "Put wall", group = grpGX)
+gFlip     = input.float(0, "Gamma flip", group = grpGX)
+gBattleHi = input.float(0, "Battle zone high", group = grpGX)
+gBattleLo = input.float(0, "Battle zone low", group = grpGX)
+gxBear   = input.string("", "Bearish GEX levels (red boxes, comma separated)", group = grpGX)
+gxBull   = input.string("", "Bullish GEX levels (blue boxes, comma separated)", group = grpGX)
+gxHalf   = input.float(3.0, "GEX box half-height (points)", minval = 0.25, step = 0.25, group = grpGX)
+gexDate  = input.string("", "GEX as of (YYYY-MM-DD, ET): levels are ignored unless this is today's date", group = grpGX)
+grpGS = "Gaussian channel (used in grading, not drawn)"
+gsOn      = input.bool(true, "Use Gaussian channel breaks as confluence", group = grpGS)
+gsPer     = input.int(144, "Sampling period", minval = 10, group = grpGS)
+gsMult    = input.float(1.414, "Band multiplier", step = 0.1, group = grpGS)
+gsLook    = input.int(30, "Break counts for N bars", minval = 1, group = grpGS)
+grpAM = "AMD (accumulation / manipulation / distribution)"
+amdOn     = input.bool(true, "Track AMD phases", group = grpAM)
+amdLen    = input.int(30, "Accumulation window (bars)", minval = 10, group = grpAM)
+amdTight  = input.float(0.6, "Tight = range below X of its 300-bar average", step = 0.05, group = grpAM)
+qContextDraw = input.bool(true, "Show AMD drawings, CRT levels and 1H/4H references", group = "Display") and not mini
+amdShow = qContextDraw
+grpBE = "Break-even at broken levels"
+beOn    = input.bool(true, "Signal break-even when price closes through the next key level", group = grpBE)
+beMove = input.bool(true, "Move the legacy engine stop on that signal", group = grpBE)
+beBuf   = input.float(0.25, "Level must be at least N x ATR past entry", step = 0.05, group = grpBE)
+grpTM = "Time: 1H / 4H candles"
+tmOn     = input.bool(true, "Use 1H + 4H candle direction (price vs candle open)", group = grpTM)
+tmLines = qContextDraw
+tmMacro  = input.bool(true, "Flag hour-turn windows (xx:50 - xx:10 ET)", group = grpTM)
+manipEnt  = input.bool(false, "Trade manipulation legs (off = purple info labels only)", group = grpAM)
+grpICT = "ICT + Candle Range Theory"
+crtOn   = input.bool(true, "Candle Range Theory (CRT)", group = grpICT)
+crtTf   = input.timeframe("60", "CRT candle timeframe", group = grpICT, tooltip = "C1 = range candle, C2 sweeps one side and closes back inside, target = other side of C1")
+crtDraw = qContextDraw
+pdOn    = input.bool(true, "Premium / discount of the day's range", group = grpICT)
+sbOn    = input.bool(true, "Silver Bullet windows (3-4, 10-11, 14-15 ET)", group = grpICT)
+smtOn   = input.bool(false, "SMT divergence vs ES", group = grpICT)
+smtSym  = input.symbol("CME_MINI:ES1!", "SMT pair", group = grpICT)
+smtLen  = input.int(20, "SMT swing lookback (bars)", minval = 5, group = grpICT)
+grpEX = "Retracement awareness (overextension)"
+extOn     = input.bool(true, "Detect when price needs a retracement", group = grpEX)
+extAtr    = input.float(4.0, "Stretched = this many ATR from VWAP", step = 0.5, group = grpEX)
+extRsi    = input.int(75, "RSI stretched above (below 100-X for shorts)", group = grpEX)
+extLegAtr = input.float(8.0, "Big leg = leg size over N ATR with no pullback", step = 0.5, group = grpEX)
+extNeed   = input.int(2, "Signs needed to call it extended", minval = 1, maxval = 5, group = grpEX)
+
+grpR = "Risk & exits"
+stopLookback = input.int(5, "Stop = extreme of last N bars", group = grpR)
+bufferTicks  = input.int(4, "Stop buffer (ticks)", group = grpR)
+maxStopAtr   = input.float(4.0, "Skip if stop wider than ATR x", step = 0.5, group = grpR)
+atrLongLen   = input.int(200, "Long ATR for stop filter (bars)", minval = 20, group = grpR)
+maxStopPts   = input.float(40, "Max stop in points (0 = off)", minval = 0, step = 5, group = grpR)
+targetR      = input.float(1.0, "First target (R)", step = 0.1, group = grpR)
+partialPct   = input.float(0.5, "Portion closed at first target", minval = 0, maxval = 1, step = 0.1, group = grpR)
+trailLen     = input.int(5, "Runner trail: swing of last N bars", group = grpR)
+
+grpV = "Filters"
+atrLen   = input.int(14, "ATR length", group = grpV)
+volMult  = input.float(0.8, "Min ATR vs 50-bar avg", step = 0.1, group = grpV)
+rsiLen   = input.int(14, "RSI length", group = grpV)
+rsiHi    = input.int(70, "No longs above RSI", group = grpV)
+rsiLo    = input.int(30, "No shorts below RSI", group = grpV)
+
+grpSe = "Sessions (New York time)"
+tz        = "America/New_York"
+asiaSess  = input.session("1800-0300", "Asia", group = grpSe)
+lonSess   = input.session("0300-0600", "London", group = grpSe)
+nySess    = input.session("0930-1130", "NY open", group = grpSe)
+useAsia   = input.bool(true, "Trade Asia", group = grpSe)
+useLon    = input.bool(true, "Trade London", group = grpSe)
+useNy     = input.bool(true, "Trade NY open", group = grpSe)
+onlyMine = input.bool(true, "Only Asia 18:00-03:00 and NY 08:00-16:00 ET", group = grpSe)
+
+// ───────── Core calcs ─────────
+emaFast = ta.ema(close, fastLen)
+emaSlow = ta.ema(close, slowLen)
+trendVal = emaFast > emaSlow ? 1 : -1
+atr = ta.atr(atrLen)
+atrAvg = ta.sma(atr, 50)
+volRatio = atr / atrAvg
+rsi = ta.rsi(close, rsiLen)
+
+// Higher-timeframe trend, non-repainting
+f_struct(int len) =>
+    float ph = ta.pivothigh(high, len, len)
+    float pl = ta.pivotlow(low, len, len)
+    var float lh = na
+    var float ll = na
+    var int d = 0
+    var int tU = na
+    var int tD = na
+    var float oL = na
+    var float oH = na
+    var float bO = na
+    var float sO = na
+    if not na(ph)
+        lh := ph
+        oH := ph
+    if not na(pl)
+        ll := pl
+        oL := pl
+    if not na(lh) and close > lh
+        bO := oL
+        d := 1
+        tU := time
+        lh := na
+    if not na(ll) and close < ll
+        sO := oH
+        d := -1
+        tD := time
+        ll := na
+    [d, tU, tD, bO, sO]
+f_structP(int len) =>
+    [d, tU, tD, bO, sO] = f_struct(len)
+    [d[1], tU[1], tD[1], bO[1], sO[1], high[1], low[1], time_close[1]]
+f_dirP(int len) =>
+    [d, tU, tD, bO, sO] = f_struct(len)
+    d[1]
+grpMT = "MTF ladder (seconds-chart entries)"
+mtPiv  = input.int(3, "Swing length on each timeframe", minval = 1, group = grpMT)
+// Each context has its own f_dirP history. The default length shares the confirmed direction.
+[tf15, srD15, qAlt15] = request.security(syminfo.tickerid, "15", [trendVal[1], f_dirP(3), mtPiv == 3 ? 0 : f_dirP(mtPiv)], lookahead = barmerge.lookahead_on)
+d15m = mtPiv == 3 ? srD15 : qAlt15
+[tf60, h1Open, h1PrevH, h1PrevL] = request.security(syminfo.tickerid, "60", [trendVal[1], open, high[1], low[1]], lookahead = barmerge.lookahead_on)
+[tf240, h4Open] = request.security(syminfo.tickerid, "240", [trendVal[1], open], lookahead = barmerge.lookahead_on)
+[tfD, pdh, pdl] = request.security(syminfo.tickerid, "D", [trendVal[1], high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+// Prior day high/low
+
+// ───────── Session levels ─────────
+inSess(s) => not na(time(timeframe.period, s, tz))
+inAsia = inSess(asiaSess)
+inLon  = inSess(lonSess)
+inNy   = inSess(nySess)
+
+var float asiaHi = na
+var float asiaLo = na
+var float asiaHiDone = na
+var float asiaLoDone = na
+if inAsia and not inAsia[1]
+    asiaHi := high
+    asiaLo := low
+else if inAsia
+    asiaHi := math.max(asiaHi, high)
+    asiaLo := math.min(asiaLo, low)
+if not inAsia and inAsia[1]
+    asiaHiDone := asiaHi
+    asiaLoDone := asiaLo
+
+var float lonHi = na
+var float lonLo = na
+var float lonHiDone = na
+var float lonLoDone = na
+if inLon and not inLon[1]
+    lonHi := high
+    lonLo := low
+else if inLon
+    lonHi := math.max(lonHi, high)
+    lonLo := math.min(lonLo, low)
+if not inLon and inLon[1]
+    lonHiDone := lonHi
+    lonLoDone := lonLo
+
+rangeLevels(bool inS) =>
+    var float hi = na
+    var float lo = na
+    var float hiDone = na
+    var float loDone = na
+    if inS and not inS[1]
+        hi := high
+        lo := low
+    else if inS
+        hi := math.max(hi, high)
+        lo := math.min(lo, low)
+    if not inS and inS[1]
+        hiDone := hi
+        loDone := lo
+    [hiDone, loDone]
+[pmHiDone, pmLoDone] = rangeLevels(inSess(pmSess))
+[onHiDone, onLoDone] = rangeLevels(inSess(onSess))
+[nyHiDone, nyLoDone] = rangeLevels(inNy)
+qTime = input.bool(true, "Apply session and news checks to SHIFT and ZONE", group = grpD)
+qStrict = input.bool(false, "CDX-style: require daily and 4H agreement", group = grpD)
+qMore = input.bool(true, "CDX-style: add early pullbacks in the SHIFT tracker", group = grpD)
+qAudit = input.bool(true, "Show history, rejection counts and exit diagnostics", group = grpD)
+bool qCD = qMode == "CDX-style"
+inKill = inSess(killSess)
+
+swingHi = ta.highest(high, swingLen)[1]
+swingLo = ta.lowest(low, swingLen)[1]
+
+// ───────── Sweeps ─────────
+sweptBelow(lvl) => not na(lvl) and low < lvl and close > lvl
+sweptAbove(lvl) => not na(lvl) and high > lvl and close < lvl
+
+bullSweep = sweptBelow(pdl) or sweptBelow(asiaLoDone) or sweptBelow(lonLoDone) or sweptBelow(swingLo) or sweptBelow(pmLoDone) or sweptBelow(onLoDone)
+bearSweep = sweptAbove(pdh) or sweptAbove(asiaHiDone) or sweptAbove(lonHiDone) or sweptAbove(swingHi) or sweptAbove(pmHiDone) or sweptAbove(onHiDone)
+sweepWin   = useBos ? bosWindow : sweepLookback
+bullRecent = nz(ta.barssince(bullSweep), 9999) <= sweepWin
+bearRecent = nz(ta.barssince(bearSweep), 9999) <= sweepWin
+
+// Sweep extremes (used as stop when BOS mode is on)
+var float bullSweepLow  = na
+var float bearSweepHigh = na
+if bullSweep
+    bullSweepLow := low
+if bearSweep
+    bearSweepHigh := high
+
+// ───────── Break of structure ─────────
+ph = ta.pivothigh(high, pivotLen, pivotLen)
+pl = ta.pivotlow(low, pivotLen, pivotLen)
+var float lastSwingHi = na
+var float lastSwingLo = na
+if not na(ph)
+    lastSwingHi := ph
+if not na(pl)
+    lastSwingLo := pl
+
+body = math.abs(close - open)
+rng  = high - low
+strongBull = close > open and rng > 0 and body / rng >= minBodyPct and rng >= minRangeAtr * atr
+strongBear = close < open and rng > 0 and body / rng >= minBodyPct and rng >= minRangeAtr * atr
+bullBos = not na(lastSwingHi) and strongBull and close > lastSwingHi and close[1] <= lastSwingHi
+bearBos = not na(lastSwingLo) and strongBear and close < lastSwingLo and close[1] >= lastSwingLo
+
+qDay = timeframe.change("D")
+// Last opposing candle before displacement. Each call owns one side.
+// A new break retires the old block even if there is no eligible candle.
+f_ob(int sd, bool bos, bool opposite) =>
+    var float top = na
+    var float bot = na
+    var int born = na
+    var int origin = -1
+    var bool tapped = false
+    var int good = na
+    bool L = sd == 1
+    if barstate.isconfirmed
+        if bos or opposite or qDay or time - born > 900000 or (L ? close < bot : close > top)
+            top := na
+            bot := na
+            good := na
+        if bos
+            for i = 1 to obLookback
+                if (close[i] - open[i]) * sd < 0
+                    if bar_index - i > origin and time_tradingday[i] == time_tradingday and (L ? close > high[i] : close < low[i])
+                        top := high[i]
+                        bot := low[i]
+                        origin := bar_index - i
+                        born := time
+                        tapped := false
+                        if showAllOb
+                            color col = L ? color.teal : color.red
+                            box.new(bar_index, top, bar_index + 20, bot, border_color = color.new(col, 45), bgcolor = color.new(col, 90), text = "OB")
+                    break
+        else if not na(top) and not tapped and low <= top and high >= bot
+            tapped := true
+            if (close - open) * sd > 0 and (L ? close > top : close < bot)
+                good := bar_index
+        if L ? (close <= top or close - top > 1.25 * atr) : (close >= bot or bot - close > 1.25 * atr)
+            good := na
+    float dist = L ? close - top : bot - close
+    bool ok = barstate.isconfirmed and not na(good) and bar_index - good <= 2 and dist > 0 and dist <= 1.25 * atr
+    [top, bot, ok]
+[obBTop, obBBot, obLongConf] = f_ob(1, bullBos, bearBos)
+[obSTop, obSBot, obShortConf] = f_ob(-1, bearBos, bullBos)
+
+// ───────── Fair value gaps ─────────
+bullFvg = low > high[2] and (low - high[2]) >= fvgMinAtr * atr
+bearFvg = high < low[2] and (low[2] - high) >= fvgMinAtr * atr
+var float bFvgTop = na
+var float bFvgBot = na
+var float sFvgTop = na
+var float sFvgBot = na
+var int lastBullFvgBar = -1000
+var int lastBearFvgBar = -1000
+bool bull2Fvg = false
+bool bear2Fvg = false
+if bullFvg
+    bull2Fvg := bar_index - lastBullFvgBar <= twoFvgBars
+    lastBullFvgBar := bar_index
+    bFvgTop := low
+    bFvgBot := high[2]
+    if showFvg and (not cleanMode or bull2Fvg)
+        box.new(bar_index - 2, low, bar_index + fvgExtend, high[2], border_color = color.new(color.blue, 60), bgcolor = color.new(color.blue, bull2Fvg ? 72 : 88))
+if bearFvg
+    bear2Fvg := bar_index - lastBearFvgBar <= twoFvgBars
+    lastBearFvgBar := bar_index
+    sFvgTop := low[2]
+    sFvgBot := high
+    if showFvg and (not cleanMode or bear2Fvg)
+        box.new(bar_index - 2, low[2], bar_index + fvgExtend, high, border_color = color.new(color.orange, 60), bgcolor = color.new(color.orange, bear2Fvg ? 72 : 88))
+// FVG is invalid once price closes through it
+if not na(bFvgBot) and close < bFvgBot
+    bFvgTop := na
+    bFvgBot := na
+if not na(sFvgTop) and close > sFvgTop
+    sFvgTop := na
+    sFvgBot := na
+
+// Fresh displacement (2FVG) in each direction: don't trade against it
+recentBull2 = nz(ta.barssince(bull2Fvg), 9999) <= noFadeBars
+recentBear2 = nz(ta.barssince(bear2Fvg), 9999) <= noFadeBars
+bsBull2 = nz(ta.barssince(bull2Fvg), 9999)
+bsBear2 = nz(ta.barssince(bear2Fvg), 9999)
+okLongFade  = not useNoFade or not recentBear2 or bsBull2 < bsBear2
+okShortFade = not useNoFade or not recentBull2 or bsBear2 < bsBull2
+
+// ───────── Fib legs (from the sweep extreme to the BOS impulse) ─────────
+legLowSince  = ta.lowest(low, bosWindow + pivotLen + 2)
+legHighSince = ta.highest(high, bosWindow + pivotLen + 2)
+var bool  bullLeg = false
+var float bLo = na
+var float bHi = na
+var float bBrokeLvl = na
+var float sBrokeLvl = na
+var int   bHiBar = 0
+var int   sLoBar = 0
+var int   bBosBar = 0
+var bool  bLegSwept = false
+var bool  sLegSwept = false
+var bool  bearLeg = false
+var float sHi = na
+var float sLo = na
+var int   sBosBar = 0
+if bullBos
+    bullLeg := true
+    bLo := not na(bullSweepLow) ? math.min(bullSweepLow, legLowSince) : legLowSince
+    bHi := high
+    bHiBar := bar_index
+    bBosBar := bar_index
+    bBrokeLvl := lastSwingHi
+    bLegSwept := bullRecent
+    bearLeg := false
+else if bullLeg
+    if high >= bHi
+        bHiBar := bar_index
+    bHi := math.max(bHi, high)
+if bearBos
+    bearLeg := true
+    sHi := not na(bearSweepHigh) ? math.max(bearSweepHigh, legHighSince) : legHighSince
+    sLo := low
+    sLoBar := bar_index
+    sBosBar := bar_index
+    sBrokeLvl := lastSwingLo
+    sLegSwept := bearRecent
+    bullLeg := false
+else if bearLeg
+    if low <= sLo
+        sLoBar := bar_index
+    sLo := math.min(sLo, low)
+if bullLeg and close < bLo
+    bullLeg := false
+if bearLeg and close > sHi
+    bearLeg := false
+
+bR = bHi - bLo
+sR = sHi - sLo
+bFa = bHi - bR * fibA
+bFd = bHi - bR * fibD
+sFa = sLo + sR * fibA
+sFd = sLo + sR * fibD
+bullFvgInZone = not na(bFvgTop) and bFvgTop >= bFd and bFvgBot <= bFa
+bearFvgInZone = not na(sFvgTop) and sFvgBot <= sFd and sFvgTop >= sFa
+contLongTrig  = useCont and bullLeg and bar_index > bBosBar + 1 and low <= bFa and close > bFd and close > open and (needFvg ? bullFvgInZone : true) and barstate.isconfirmed
+contShortTrig = useCont and bearLeg and bar_index > sBosBar + 1 and high >= sFa and close < sFd and close < open and (needFvg ? bearFvgInZone : true) and barstate.isconfirmed
+
+// ───────── NY open killzone: dip under the prior range, strong candle reclaims it ─────────
+priorLo = ta.lowest(low, 30)[killSweepBars]
+priorHi = ta.highest(high, 30)[killSweepBars]
+dipLo   = ta.lowest(low, killSweepBars)
+popHi   = ta.highest(high, killSweepBars)
+dipped  = dipLo < priorLo
+popped  = popHi > priorHi
+killLongTrig  = useKill and inKill and dipped and strongBull and close > priorLo and okLongFade and barstate.isconfirmed
+killShortTrig = useKill and inKill and popped and strongBear and close < priorHi and okShortFade and barstate.isconfirmed
+
+// ───────── Displacement: 2FVG + BOS, then a limit order at the latest FVG ─────────
+bsBullBos = nz(ta.barssince(bullBos), 999)
+bsBearBos = nz(ta.barssince(bearBos), 999)
+dispLongCond  = useDisp and not na(bFvgTop) and ((bull2Fvg and bsBullBos <= dispWindow) or (bullBos and bsBull2 <= dispWindow)) and barstate.isconfirmed
+dispShortCond = useDisp and not na(sFvgBot) and ((bear2Fvg and bsBearBos <= dispWindow) or (bearBos and bsBear2 <= dispWindow)) and barstate.isconfirmed
+
+// ───────── Confluence score ─────────
+volOk  = volRatio >= volMult
+sessOk = (useAsia and inAsia) or (useLon and inLon) or (useNy and inNy)
+
+longScore  = (bullRecent ? 1 : 0) + (tf15 == 1 ? 1 : 0) + (tf60 == 1 ? 1 : 0) + (volOk ? 1 : 0) + (sessOk ? 1 : 0) + (rsi < rsiHi ? 1 : 0)
+contLongScore  = (bullFvgInZone ? 1 : 0) + (tf15 == 1 ? 1 : 0) + (tf60 == 1 ? 1 : 0) + (volOk ? 1 : 0) + (sessOk ? 1 : 0) + (rsi < rsiHi ? 1 : 0)
+contShortScore = (bearFvgInZone ? 1 : 0) + (tf15 == -1 ? 1 : 0) + (tf60 == -1 ? 1 : 0) + (volOk ? 1 : 0) + (sessOk ? 1 : 0) + (rsi > rsiLo ? 1 : 0)
+killLongScore  = (dipped ? 1 : 0) + (strongBull ? 1 : 0) + (tf15 == 1 ? 1 : 0) + (volOk ? 1 : 0) + (inKill ? 1 : 0) + (rsi < rsiHi ? 1 : 0)
+killShortScore = (popped ? 1 : 0) + (strongBear ? 1 : 0) + (tf15 == -1 ? 1 : 0) + (volOk ? 1 : 0) + (inKill ? 1 : 0) + (rsi > rsiLo ? 1 : 0)
+dispLongScore  = 1 + (tf15 == 1 ? 1 : 0) + (tf60 == 1 ? 1 : 0) + (volOk ? 1 : 0) + (sessOk ? 1 : 0) + (rsi < rsiHi ? 1 : 0)
+dispShortScore = 1 + (tf15 == -1 ? 1 : 0) + (tf60 == -1 ? 1 : 0) + (volOk ? 1 : 0) + (sessOk ? 1 : 0) + (rsi > rsiLo ? 1 : 0)
+// Reversal grading: what makes a swing reversal good (no 15m/1h trend points)
+majorBullSweep = sweptBelow(pdl) or sweptBelow(asiaLoDone) or sweptBelow(lonLoDone) or sweptBelow(pmLoDone) or sweptBelow(onLoDone)
+majorBearSweep = sweptAbove(pdh) or sweptAbove(asiaHiDone) or sweptAbove(lonHiDone) or sweptAbove(pmHiDone) or sweptAbove(onHiDone)
+majorBullRecent = nz(ta.barssince(majorBullSweep), 9999) <= sweepWin
+majorBearRecent = nz(ta.barssince(majorBearSweep), 9999) <= sweepWin
+rsiMinRecent = ta.lowest(rsi, sweepWin + 1)
+rsiMaxRecent = ta.highest(rsi, sweepWin + 1)
+revBull2 = bsBull2 <= sweepWin
+revBear2 = bsBear2 <= sweepWin
+revObLong  = obLongConf and not na(obBBot) and not na(bullSweepLow) and math.abs(obBBot - bullSweepLow) <= revObAtr * atr
+revObShort = obShortConf and not na(obSTop) and not na(bearSweepHigh) and math.abs(obSTop - bearSweepHigh) <= revObAtr * atr
+revBiasLong  = not revUseBias or tf240 == 1
+revBiasShort = not revUseBias or tf240 == -1
+// Core 5 = sweep, BOS, 2FVG, OB at the sweep, session. All 5 = A+. RSI extreme is a bonus point (lifts 4/5 to A).
+revLongCore  = (majorBullRecent ? 1 : 0) + (bsBullBos <= sweepWin ? 1 : 0) + (revBull2 ? 1 : 0) + (revObLong ? 1 : 0) + (sessOk ? 1 : 0)
+revShortCore = (majorBearRecent ? 1 : 0) + (bsBearBos <= sweepWin ? 1 : 0) + (revBear2 ? 1 : 0) + (revObShort ? 1 : 0) + (sessOk ? 1 : 0)
+revLongScore  = revBiasLong ? math.min(6, revLongCore + (revLongCore == 5 ? 1 : 0) + (rsiMinRecent < revRsiLo ? 1 : 0)) : 0
+revShortScore = revBiasShort ? math.min(6, revShortCore + (revShortCore == 5 ? 1 : 0) + (rsiMaxRecent > revRsiHi ? 1 : 0)) : 0
+shortScore = (bearRecent ? 1 : 0) + (tf15 == -1 ? 1 : 0) + (tf60 == -1 ? 1 : 0) + (volOk ? 1 : 0) + (sessOk ? 1 : 0) + (rsi > rsiLo ? 1 : 0)
+
+// Trigger: sweep, then price reclaims the fast EMA. Confirmed bars only.
+crossUp   = ta.crossover(close, emaFast)
+crossDn   = ta.crossunder(close, emaFast)
+longTrig  = bullRecent and (useBos ? bullBos : crossUp) and okLongFade and barstate.isconfirmed
+shortTrig = bearRecent and (useBos ? bearBos : crossDn) and okShortFade and barstate.isconfirmed
+// Reversal trigger: after a major sweep + BOS, enter on the bar our own 2FVG prints (that 2FVG ends the opposite drive)
+revLongTrig  = majorBullRecent and bull2Fvg and bsBullBos <= sweepWin and barstate.isconfirmed
+revShortTrig = majorBearRecent and bear2Fvg and bsBearBos <= sweepWin and barstate.isconfirmed
+
+lowestStop  = ta.lowest(low, stopLookback)
+highestStop = ta.highest(high, stopLookback)
+trailLong   = ta.lowest(low, trailLen)[1]
+trailShort  = ta.highest(high, trailLen)[1]
+trailLongH  = ta.lowest(low, runnerTrail)[1]
+trailShortH = ta.highest(high, runnerTrail)[1]
+var bool  tradeIsSniper = false
+var float maxRunPts = 0.0
+
+gradeTxt(s) => s >= 6 ? "A+" : s == 5 ? "A" : s == 4 ? "B" : "C"
+
+// ───────── Daily counters (trading day starts at the futures session open) ─────────
+newDay = ta.change(time("D")) != 0
+var int dayTrades = 0
+var int dayLosses = 0
+if newDay
+    dayTrades := 0
+    dayLosses := 0
+inMyA = inSess("1800-0300")
+inMyN = inSess("0800-1600")
+if onlyMine and inMyN and not inMyN[1]
+    dayTrades := 0
+    dayLosses := 0
+
+// ───────── Trade simulation (one position at a time) ─────────
+var int   dir     = 0
+var float entry   = na
+var float stop    = na
+var float risk    = na
+var float t1      = na
+var float t1R     = 1.0
+var int   sniperSkipped = 0
+var bool  t1Hit   = false
+var bool  openIsRev = false
+var int   lastRevT  = na
+var int   lastRevDir = 0
+var float lastRevR  = na
+var int   entryBar = 0
+var int qEngineTimers = 0
+
+var float eDraw = na
+var int eScore = 0
+atrLong = ta.atr(atrLongLen)
+refAtr  = math.max(atr, nz(atrLong, atr))
+
+// Pending displacement limit orders
+var float pLong = na
+var float pLongStop = na
+var int   pLongBar = 0
+var float pShort = na
+var float pShortStop = na
+var int   pShortBar = 0
+
+float result = na
+if dir != 0
+    bool isLong = dir == 1
+    maxRunPts := math.max(maxRunPts, isLong ? high - entry : entry - low)
+    if not t1Hit
+        bool stopped = isLong ? low <= stop : high >= stop
+        bool hitT1   = isLong ? high >= t1 : low <= t1
+        if stopped
+            // Scores the actual stop: -1R at the original stop, ~0R once moved to break-even
+            result := isLong ? (stop - entry) / risk : (entry - stop) / risk
+        else if hitT1
+            t1Hit := true
+            stop := entry
+        else if timeStopBars > 0 and bar_index - entryBar >= timeStopBars
+            qEngineTimers += 1
+            result := isLong ? (close - entry) / risk : (entry - close) / risk
+    else
+        bool holdT = holdMode and tradeIsSniper
+        bool apHold = apDol and eScore >= apMin and not na(eDraw) and (isLong ? entry + maxRunPts < eDraw : entry - maxRunPts > eDraw)
+        stop := apHold ? (isLong ? math.max(stop, entry) : math.min(stop, entry)) : isLong ? math.max(stop, holdT ? trailLongH : trailLong) : math.min(stop, holdT ? trailShortH : trailShort)
+        bool stopped2 = isLong ? low <= stop : high >= stop
+        if stopped2
+            float runR = isLong ? (stop - entry) / risk : (entry - stop) / risk
+            result := partialPct * t1R + (1 - partialPct) * runR
+
+if not na(result)
+    if openIsRev
+        lastRevR := result
+        openIsRev := false
+    if result < -0.001
+        dayLosses += 1
+    dir := 0
+
+// Expire or create displacement limit orders
+bool cancelLong = false
+bool cancelShort = false
+bool newLimitLong = false
+bool newLimitShort = false
+if not na(pLong) and (bar_index - pLongBar > dispWindow or close < pLongStop or dir != 0)
+    pLong := na
+    cancelLong := true
+if not na(pShort) and (bar_index - pShortBar > dispWindow or close > pShortStop or dir != 0)
+    pShort := na
+    cancelShort := true
+
+bool longSig  = false
+bool shortSig = false
+bool limitFill = false
+bool isRev = false
+bool isTdEntry = false
+var int revCount = 0
+var int revAll = 0
+string sigName = ""
+int sigScore = 0
+// Conflict filter: an opposite-direction A/A+ setup in the last N bars means chop. Skip.
+longSetupNow  = (killLongTrig and killLongScore >= conflictMin) or (longTrig and math.max(longScore, revLongScore) >= conflictMin) or (revLongTrig and revLongScore >= conflictMin) or (contLongTrig and contLongScore >= conflictMin) or (dispLongCond and dispLongScore >= conflictMin)
+shortSetupNow = (killShortTrig and killShortScore >= conflictMin) or (shortTrig and math.max(shortScore, revShortScore) >= conflictMin) or (revShortTrig and revShortScore >= conflictMin) or (contShortTrig and contShortScore >= conflictMin) or (dispShortCond and dispShortScore >= conflictMin)
+var int lastLongSetupBar  = na
+var int lastShortSetupBar = na
+var int conflictBlocked = 0
+conflictLong  = useConflict and not na(lastShortSetupBar) and bar_index - lastShortSetupBar <= conflictBars
+conflictShort = useConflict and not na(lastLongSetupBar) and bar_index - lastLongSetupBar <= conflictBars
+if longSetupNow
+    lastLongSetupBar := bar_index
+if shortSetupNow
+    lastShortSetupBar := bar_index
+// ───────── Trend-day module (adds setups; does not change Sniper) ─────────
+vwapV = ta.vwap(hlc3)
+tdLongDay  = useTD and tf15 == 1 and tf60 == 1 and close > vwapV and vwapV > vwapV[15]
+tdShortDay = useTD and tf15 == -1 and tf60 == -1 and close < vwapV and vwapV < vwapV[15]
+var int tdShLegL = -1
+var int tdShLegS = -1
+var int tdRtLegL = -1
+var int tdRtLegS = -1
+// Shallow pullback (0.236-0.5) into the leg's FVG on a displacement leg, close back in trend
+tdShallowL = tdLongDay and bullLeg and bar_index > bBosBar + 1 and bsBull2 <= bar_index - bBosBar + 3 and low <= bHi - bR * 0.236 and low > bHi - bR * fibA and not na(bFvgTop) and low <= bFvgTop + 0.25 * atr and close > bFvgTop and close > open and tdShLegL != bBosBar and barstate.isconfirmed
+tdShallowS = tdShortDay and bearLeg and bar_index > sBosBar + 1 and bsBear2 <= bar_index - sBosBar + 3 and high >= sLo + sR * 0.236 and high < sLo + sR * fibA and not na(sFvgBot) and high >= sFvgBot - 0.25 * atr and close < sFvgBot and close < open and tdShLegS != sBosBar and barstate.isconfirmed
+// BOS retest: price comes back to the broken swing level and holds it
+tdRetestL = tdLongDay and bullLeg and not na(bBrokeLvl) and bar_index > bBosBar + 2 and low <= bBrokeLvl + 0.25 * atr and low >= bBrokeLvl - 0.5 * atr and close > bBrokeLvl and close > open and tdRtLegL != bBosBar and barstate.isconfirmed
+tdRetestS = tdShortDay and bearLeg and not na(sBrokeLvl) and bar_index > sBosBar + 2 and high >= sBrokeLvl - 0.25 * atr and high <= sBrokeLvl + 0.5 * atr and close < sBrokeLvl and close < open and tdRtLegS != sBosBar and barstate.isconfirmed
+tdOpenL = useTD and killLongTrig and killLongScore >= killMinScore
+tdOpenS = useTD and killShortTrig and killShortScore >= killMinScore
+bool lockedNow = sesLock and (dayTrades >= maxTrades or dayLosses >= lockLosses)
+bool canTrade = not lockedNow or fwdTest
+// Sniper: continuation only, leg started with a liquidity sweep, 15m + 1h agree, own 2FVG printed in this leg
+// Structure for stops: the pullback's own swing low / high (the higher low / lower high being defended)
+// Pullback swing: only the bars since the leg's high (longs) / low (shorts) was printed
+lenSinceBullBos = math.max(1, math.min(400, bar_index - bHiBar + 1))
+lenSinceBearBos = math.max(1, math.min(400, bar_index - sLoBar + 1))
+protLowL  = ta.lowest(low, lenSinceBullBos)
+protHighS = ta.highest(high, lenSinceBearBos)
+// ───────── AMD: accumulation (tight range) -> manipulation (fake-out sweep) -> distribution (real leg) ─────────
+amdHiN = ta.highest(high, amdLen)
+amdLoN = ta.lowest(low, amdLen)
+amdRange = amdHiN - amdLoN
+amdAvg   = ta.sma(amdRange, 300)
+amdIsTight = amdOn and not na(amdAvg) and amdRange < amdTight * amdAvg
+var int   amdState = 0
+var int   amdDir = 0
+var float accHi = na
+var float accLo = na
+var int   accStart = 0
+var int   amdBar = 0
+var float accR = na
+var float mExt = na
+var int   manipUsed = -1
+if amdIsTight and amdState != 2
+    if amdState != 1
+        accStart := bar_index - amdLen + 1
+    amdState := 1
+    accHi := amdHiN
+    accLo := amdLoN
+    amdBar := bar_index
+else if amdState == 1
+    if low < accLo and close > accLo
+        amdState := 2
+        amdDir := 1
+        amdBar := bar_index
+        accR := accHi - accLo
+        mExt := low
+        if amdShow
+            box.new(accStart, accHi, bar_index, accLo, border_color = color.new(color.gray, 40), bgcolor = color.new(color.gray, 88), text = "ACCUMULATION", text_color = color.new(color.white, 30), text_size = size.tiny)
+            label.new(bar_index, low, "M", style = label.style_label_up, color = color.new(color.purple, 20), textcolor = color.white, size = size.tiny, tooltip = "Manipulation: swept the accumulation low and closed back inside. Longs favored; wait for D UP or a pullback entry.")
+    else if high > accHi and close < accHi
+        amdState := 2
+        amdDir := -1
+        amdBar := bar_index
+        accR := accHi - accLo
+        mExt := high
+        if amdShow
+            box.new(accStart, accHi, bar_index, accLo, border_color = color.new(color.gray, 40), bgcolor = color.new(color.gray, 88), text = "ACCUMULATION", text_color = color.new(color.white, 30), text_size = size.tiny)
+            label.new(bar_index, high, "M", style = label.style_label_down, color = color.new(color.purple, 20), textcolor = color.white, size = size.tiny, tooltip = "Manipulation: swept the accumulation high and closed back inside. Shorts favored; wait for D DOWN or a pullback entry.")
+    else if bar_index - amdBar > amdLen
+        amdState := 0
+else if amdState == 2
+    if amdDir == 1 and close > accHi
+        amdState := 3
+        amdBar := bar_index
+        if amdShow
+            label.new(bar_index, low, "D UP", style = label.style_label_up, color = color.new(color.teal, 20), textcolor = color.white, size = size.tiny, tooltip = "Distribution: real leg up out of the range after the fake-out low")
+    else if amdDir == -1 and close < accLo
+        amdState := 3
+        amdBar := bar_index
+        if amdShow
+            label.new(bar_index, high, "D DOWN", style = label.style_label_down, color = color.new(color.red, 20), textcolor = color.white, size = size.tiny, tooltip = "Distribution: real leg down out of the range after the fake-out high")
+    else if (amdDir == 1 and close < accLo - 0.5 * atr) or (amdDir == -1 and close > accHi + 0.5 * atr) or bar_index - amdBar > 90
+        amdState := 0
+else if amdState == 3
+    if (amdDir == 1 and bearBos) or (amdDir == -1 and bullBos) or bar_index - amdBar > 180
+        amdState := 0
+amdLongOk  = amdOn and amdDir == 1 and (amdState == 3 or amdState == 2)
+amdShortOk = amdOn and amdDir == -1 and (amdState == 3 or amdState == 2)
+// ───────── Candle Range Theory: C1 range, C2 sweeps a side and closes back inside -> target the other side ─────────
+[crtC1H, crtC1L, crtC2H, crtC2L, crtC2C] = request.security(syminfo.tickerid, crtTf, [high[2], low[2], high[1], low[1], close[1]], lookahead = timeframe.in_seconds() > timeframe.in_seconds(crtTf) ? barmerge.lookahead_off : barmerge.lookahead_on)
+var int   crtDir = 0
+var float crtTgt = na
+var float crtInv = na
+if crtOn and timeframe.change(crtTf)
+    if crtC2L < crtC1L and crtC2C > crtC1L and crtC2C < crtC1H
+        crtDir := 1
+        crtTgt := crtC1H
+        crtInv := crtC2L
+    else if crtC2H > crtC1H and crtC2C < crtC1H and crtC2C > crtC1L
+        crtDir := -1
+        crtTgt := crtC1L
+        crtInv := crtC2H
+    else
+        crtDir := 0
+    if crtDraw and crtDir != 0
+        line.new(bar_index, crtTgt, bar_index + 60, crtTgt, color = color.new(color.aqua, 20), style = line.style_dashed, width = 2)
+        line.new(bar_index, crtInv, bar_index + 60, crtInv, color = color.new(color.aqua, 60), style = line.style_dotted)
+        label.new(bar_index, crtTgt, "CRT " + (crtDir == 1 ? "BULL" : "BEAR") + " target " + str.tostring(crtTgt, format.mintick), style = label.style_label_left, color = color.new(color.aqua, 30), textcolor = color.black, size = size.tiny, tooltip = "Candle Range Theory: the last " + crtTf + " candle swept the prior candle's " + (crtDir == 1 ? "low" : "high") + " and closed back inside. Target = other side of the range. Invalid past " + str.tostring(crtInv, format.mintick))
+if crtDir == 1 and (high >= crtTgt or close < crtInv)
+    crtDir := 0
+if crtDir == -1 and (low <= crtTgt or close > crtInv)
+    crtDir := 0
+crtLongOk  = crtOn and crtDir == 1
+crtShortOk = crtOn and crtDir == -1
+// ───────── Time: where price sits inside the current 1H and 4H candles ─────────
+h4CloseT = time_close("240")
+h1CloseT = time_close("60")
+minsTo4h = na(h4CloseT) ? na : math.round((h4CloseT - time_close) / 60000)
+minsTo1h = na(h1CloseT) ? na : math.round((h1CloseT - time_close) / 60000)
+mOfHour = minute(time, "America/New_York")
+inMacro = tmMacro and (mOfHour >= 50 or mOfHour < 10)
+h1Bull = close > h1Open
+h4Bull = close > h4Open
+tmLongOk  = tmOn and h1Bull and h4Bull
+tmShortOk = tmOn and not h1Bull and not h4Bull
+var line tmL1 = na
+var line tmL4 = na
+var line tmPH = na
+var line tmPL = na
+if tmLines and barstate.islast
+    line.delete(tmL1)
+    line.delete(tmL4)
+    line.delete(tmPH)
+    line.delete(tmPL)
+    tmL1 := line.new(bar_index - 60, h1Open, bar_index + 20, h1Open, color = color.new(color.silver, 30), style = line.style_dotted)
+    tmL4 := line.new(bar_index - 240, h4Open, bar_index + 20, h4Open, color = color.new(color.white, 10), width = 2, style = line.style_dashed)
+    tmPH := line.new(bar_index - 60, h1PrevH, bar_index + 20, h1PrevH, color = color.new(color.silver, 60))
+    tmPL := line.new(bar_index - 60, h1PrevL, bar_index + 20, h1PrevL, color = color.new(color.silver, 60))
+// ───────── ICT: premium / discount, Silver Bullet, SMT ─────────
+var float dayHi = na
+var float dayLo = na
+if ta.change(time("D")) != 0
+    dayHi := high
+    dayLo := low
+else
+    dayHi := math.max(nz(dayHi, high), high)
+    dayLo := math.min(nz(dayLo, low), low)
+dayEq = (dayHi + dayLo) / 2
+inDiscount = pdOn and close < dayEq
+inPremium  = pdOn and close > dayEq
+inSB = sbOn and (not na(time(timeframe.period, "0300-0400", "America/New_York")) or not na(time(timeframe.period, "1000-1100", "America/New_York")) or not na(time(timeframe.period, "1400-1500", "America/New_York")))
+[smtL, smtH] = request.security(smtSym, timeframe.period, [low[1], high[1]], gaps = barmerge.gaps_on, ignore_invalid_symbol = true)
+nqLL = low[1] < ta.lowest(low, smtLen)[2]
+nqHH = high[1] > ta.highest(high, smtLen)[2]
+esPrevL = ta.lowest(smtL, smtLen)[1]
+esPrevH = ta.highest(smtH, smtLen)[1]
+smtBullEv = smtOn and nqLL and smtL > esPrevL
+smtBearEv = smtOn and nqHH and smtH < esPrevH
+smtLongOk  = smtOn and nz(ta.barssince(smtBullEv), 9999) <= smtLen
+smtShortOk = smtOn and nz(ta.barssince(smtBearEv), 9999) <= smtLen
+if smtBullEv and not smtBullEv[1] and barstate.isconfirmed and not mini
+    label.new(bar_index, low, "SMT", style = label.style_label_up, color = color.new(color.fuchsia, 30), textcolor = color.white, size = size.tiny, tooltip = "Bullish SMT: MNQ made a new low, ES did not")
+if smtBearEv and not smtBearEv[1] and barstate.isconfirmed and not mini
+    label.new(bar_index, high, "SMT", style = label.style_label_down, color = color.new(color.fuchsia, 30), textcolor = color.white, size = size.tiny, tooltip = "Bearish SMT: MNQ made a new high, ES did not")
+// Manipulation-leg entry: the fake-out swept the range and price reclaims it with a strong candle
+if amdState == 2 and amdDir == 1
+    mExt := math.min(nz(mExt, low), low)
+if amdState == 2 and amdDir == -1
+    mExt := math.max(nz(mExt, high), high)
+manipLongSetup  = amdState == 2 and amdDir == 1 and close > accLo and strongBull and tf60 != -1 and manipUsed != amdBar and bar_index - amdBar <= 15 and barstate.isconfirmed
+manipShortSetup = amdState == 2 and amdDir == -1 and close < accHi and strongBear and tf60 != 1 and manipUsed != amdBar and bar_index - amdBar <= 15 and barstate.isconfirmed
+manipLongTrig  = manipEnt and manipLongSetup
+manipShortTrig = manipEnt and manipShortSetup
+// ───────── Today's high / low + session opens ─────────
+var int dHiB = na
+var int dLoB = na
+if ta.change(time("D")) != 0
+    dHiB := time
+    dLoB := time
+else
+    if high >= dayHi
+        dHiB := time
+    if low <= dayLo
+        dLoB := time
+inDS = not na(time(timeframe.period, "1800-1700", "America/New_York"))
+var float soD = na
+var int sbD = na
+if inDS and not inDS[1]
+    soD := open
+    sbD := time
+inAS = not na(time(timeframe.period, "2000-2359", "America/New_York"))
+var float soA = na
+var int sbA = na
+if inAS and not inAS[1]
+    soA := open
+    sbA := time
+inMS = not na(time(timeframe.period, "0000-0300", "America/New_York"))
+var float soM = na
+var int sbM = na
+if inMS and not inMS[1]
+    soM := open
+    sbM := time
+inLS = not na(time(timeframe.period, "0300-0930", "America/New_York"))
+var float soL = na
+var int sbL = na
+if inLS and not inLS[1]
+    soL := open
+    sbL := time
+inNS = not na(time(timeframe.period, "0930-1600", "America/New_York"))
+var float soN = na
+var int sbN = na
+if inNS and not inNS[1]
+    soN := open
+    sbN := time
+f_lvl(bool on, float px, int t0, string txt, color col, string sty, color lcol, color tcol) =>
+    var line ln = na
+    var label lb = na
+    line.delete(ln)
+    label.delete(lb)
+    if on
+        ln := line.new(t0, px, time + 30 * timeframe.in_seconds() * 1000, px, xloc = xloc.bar_time, color = col, style = sty)
+        lb := label.new(bar_index + 30, px, txt + str.tostring(px, format.mintick), style = label.style_label_left, color = lcol, textcolor = tcol, size = size.tiny)
+    on
+if barstate.islast
+    f_lvl(lvlDay and not na(dayHi) and not na(dHiB), dayHi, dHiB, "DAY HIGH ", color.lime, line.style_solid, color.new(color.lime, 70), color.white)
+    f_lvl(lvlDay and not na(dayLo) and not na(dLoB), dayLo, dLoB, "DAY LOW ", color.red, line.style_solid, color.new(color.red, 70), color.white)
+// ───────── Bias + draw on liquidity: resting highs/lows, equal highs/lows, unfilled gaps, range 0.5 ─────────
+var int lqHiSwBar = na
+var int lqLoSwBar = na
+var array<float> lqH  = array.new<float>()
+var array<int>   lqHB = array.new<int>()
+var array<bool>  lqHE = array.new<bool>()
+var array<float> lqL  = array.new<float>()
+var array<int>   lqLB = array.new<int>()
+var array<bool>  lqLE = array.new<bool>()
+var array<float> gUpT = array.new<float>()
+var array<float> gUpB = array.new<float>()
+var array<float> gDnT = array.new<float>()
+var array<float> gDnB = array.new<float>()
+if dolOn and not na(ph)
+    bool eqH = false
+    if array.size(lqH) > 0
+        for i = 0 to array.size(lqH) - 1
+            if math.abs(array.get(lqH, i) - ph) <= eqTol * atr
+                eqH := true
+                array.set(lqHE, i, true)
+    array.push(lqH, ph)
+    array.push(lqHB, bar_index - pivotLen)
+    array.push(lqHE, eqH)
+    if array.size(lqH) > dolMax
+        array.shift(lqH)
+        array.shift(lqHB)
+        array.shift(lqHE)
+if dolOn and not na(pl)
+    bool eqL = false
+    if array.size(lqL) > 0
+        for i = 0 to array.size(lqL) - 1
+            if math.abs(array.get(lqL, i) - pl) <= eqTol * atr
+                eqL := true
+                array.set(lqLE, i, true)
+    array.push(lqL, pl)
+    array.push(lqLB, bar_index - pivotLen)
+    array.push(lqLE, eqL)
+    if array.size(lqL) > dolMax
+        array.shift(lqL)
+        array.shift(lqLB)
+        array.shift(lqLE)
+// swept pools are removed
+if array.size(lqH) > 0
+    for i = array.size(lqH) - 1 to 0
+        if high > array.get(lqH, i)
+            lqHiSwBar := bar_index
+            array.remove(lqH, i)
+            array.remove(lqHB, i)
+            array.remove(lqHE, i)
+if array.size(lqL) > 0
+    for i = array.size(lqL) - 1 to 0
+        if low < array.get(lqL, i)
+            lqLoSwBar := bar_index
+            array.remove(lqL, i)
+            array.remove(lqLB, i)
+            array.remove(lqLE, i)
+// unfilled gaps (fill = price trades through the whole gap)
+if dolOn and low > high[2]
+    array.push(gUpT, low)
+    array.push(gUpB, high[2])
+    if array.size(gUpT) > dolMax
+        array.shift(gUpT)
+        array.shift(gUpB)
+if dolOn and high < low[2]
+    array.push(gDnT, low[2])
+    array.push(gDnB, high)
+    if array.size(gDnT) > dolMax
+        array.shift(gDnT)
+        array.shift(gDnB)
+var float ifBullT = na
+var float ifBullB = na
+var int ifBullBar = na
+var float ifBearT = na
+var float ifBearB = na
+var int ifBearBar = na
+if array.size(gUpT) > 0
+    for i = array.size(gUpT) - 1 to 0
+        if low <= array.get(gUpB, i)
+            if close < array.get(gUpB, i)
+                ifBearT := array.get(gUpT, i)
+                ifBearB := array.get(gUpB, i)
+                ifBearBar := bar_index
+            array.remove(gUpT, i)
+            array.remove(gUpB, i)
+if array.size(gDnT) > 0
+    for i = array.size(gDnT) - 1 to 0
+        if high >= array.get(gDnT, i)
+            if close > array.get(gDnT, i)
+                ifBullT := array.get(gDnT, i)
+                ifBullB := array.get(gDnB, i)
+                ifBullBar := bar_index
+            array.remove(gDnT, i)
+            array.remove(gDnB, i)
+// bias score: 15m, 1h, 4H candle, structure leg, VWAP
+biasScore = (tf15 == 1 ? 1 : tf15 == -1 ? -1 : 0) + (tf60 == 1 ? 1 : tf60 == -1 ? -1 : 0) + (h4Bull ? 1 : -1) + (bullLeg ? 1 : bearLeg ? -1 : 0) + (close > vwapV ? 1 : -1)
+bias = not dolOn ? 0 : biasScore >= 2 ? 1 : biasScore <= -2 ? -1 : 0
+biasLongOk  = bias == 1
+biasShortOk = bias == -1
+// Prior levels only. A wick formed on the entry bar cannot be its own target.
+f_wall(int sd, array<float> pools, array<float> gaps) =>
+    array<float> lv = sd == 1 ? array.from(pdh, asiaHiDone, lonHiDone, nyHiDone, pmHiDone, onHiDone, newDay ? na : dayHi[1]) : array.from(pdl, asiaLoDone, lonLoDone, nyLoDone, pmLoDone, onLoDone, newDay ? na : dayLo[1])
+    float best = na
+    for v in lv
+        if (v - close) * sd > 0 and (na(best) or (v - best) * sd < 0)
+            best := v
+    float majorPx = best
+    for v in pools
+        if (v - close) * sd > 0 and (na(best) or (v - best) * sd < 0)
+            best := v
+    for v in gaps
+        if (v - close) * sd > 0 and (na(best) or (v - best) * sd < 0)
+            best := v
+    [best, majorPx]
+[upTgt, qMajorH] = f_wall(1, lqH, gDnB)
+[dnTgt, qMajorL] = f_wall(-1, lqL, gUpT)
+string upNm = "overhead"
+string dnNm = "below"
+rangeEq = dayEq
+inKZ = not na(time(timeframe.period, "0830-1100", "America/New_York")) or not na(time(timeframe.period, "1330-1530", "America/New_York"))
+var line dolLn = na
+var label dolLb = na
+var line lqUpLn = na
+var line lqDnLn = na
+// ───────── Gaussian channel (4-pole) - breaks above/below = continuation confluence ─────────
+gaussF(float src, float a) =>
+    float f = na
+    float x = 1 - a
+    f := math.pow(a, 4) * src + 4 * x * nz(f[1], src) - 6 * x * x * nz(f[2], src) + 4 * x * x * x * nz(f[3], src) - x * x * x * x * nz(f[4], src)
+    f
+gsBeta  = (1 - math.cos(2 * math.pi / gsPer)) / (math.pow(1.414, 2.0 / 4) - 1)
+gsAlpha = -gsBeta + math.sqrt(gsBeta * gsBeta + 2 * gsBeta)
+gsMid = gaussF(hlc3, gsAlpha)
+gsTr  = gaussF(ta.tr(true), gsAlpha)
+gsUp  = gsMid + gsTr * gsMult
+gsDn  = gsMid - gsTr * gsMult
+gsBullRecent = nz(ta.barssince(close > gsUp), 9999) <= gsLook
+gsBearRecent = nz(ta.barssince(close < gsDn), 9999) <= gsLook
+gLongOk  = gsOn and gsBullRecent and gsMid > gsMid[1] and close > gsMid
+gShortOk = gsOn and gsBearRecent and gsMid < gsMid[1] and close < gsMid
+// ───────── GEX levels ─────────
+bool gexHas = gexOn and (gCallWall + gPutWall + gFlip + gBattleHi + gBattleLo > 0 or gxBear != "" or gxBull != "")
+bool gexStale = gexHas and gexDate != str.format_time(timenow, "yyyy-MM-dd", tz) and gexDate != str.format_time(timenow + 21600000, "yyyy-MM-dd", tz)
+gxV(float v) => gexOn and gexDate == str.format_time(time_tradingday, "yyyy-MM-dd", "UTC") and v > 0 ? v : na
+gxCall = gxV(gCallWall)
+gxPut  = gxV(gPutWall)
+gxFlip = gxV(gFlip)
+gxBHi  = gxV(gBattleHi)
+gxBLo  = gxV(gBattleLo)
+gxPathTxt(int sd, float ent, float tgt) =>
+    string t = ""
+    if sd == 1 and not na(gxCall) and gxCall > ent and gxCall < tgt
+        t := "\nCALL WALL " + str.tostring(gxCall, format.mintick) + " before TP2"
+    if sd == -1 and not na(gxPut) and gxPut < ent and gxPut > tgt
+        t := "\nPUT WALL " + str.tostring(gxPut, format.mintick) + " before TP2"
+    t
+// ───────── Retracement awareness: is price stretched and due for a pullback? ─────────
+extVw = atr > 0 ? (close - vwapV) / atr : 0.0
+extSigUp = (extVw > extAtr ? 1 : 0) + (rsi > extRsi ? 1 : 0) + (gsOn and close > gsUp ? 1 : 0) + (bullLeg and bR > extLegAtr * atr and bHi - close < 0.236 * bR ? 1 : 0) + (not na(gxCall) and math.abs(gxCall - close) < 0.5 * atr ? 1 : 0)
+extSigDn = (extVw < -extAtr ? 1 : 0) + (rsi < 100 - extRsi ? 1 : 0) + (gsOn and close < gsDn ? 1 : 0) + (bearLeg and sR > extLegAtr * atr and close - sLo < 0.236 * sR ? 1 : 0) + (not na(gxPut) and math.abs(close - gxPut) < 0.5 * atr ? 1 : 0)
+extUp = extOn and extSigUp >= extNeed
+extDn = extOn and extSigDn >= extNeed
+retraceL = bullLeg and bR > 0 ? math.max(vwapV, bHi - bR * 0.5) : vwapV
+retraceS = bearLeg and sR > 0 ? math.min(vwapV, sLo + sR * 0.5) : vwapV
+if extUp and not extUp[1] and barstate.isconfirmed and not mini
+    label.new(bar_index, high, "EXT", style = label.style_label_down, color = color.new(color.orange, 20), textcolor = color.black, size = size.tiny, tooltip = "Extended up (" + str.tostring(extSigUp) + " signs): stretched from VWAP / RSI / Gauss / big leg / call wall. Don't chase longs - wait for a retracement toward " + str.tostring(retraceL, format.mintick))
+if extDn and not extDn[1] and barstate.isconfirmed and not mini
+    label.new(bar_index, low, "EXT", style = label.style_label_up, color = color.new(color.orange, 20), textcolor = color.black, size = size.tiny, tooltip = "Extended down (" + str.tostring(extSigDn) + " signs). Don't chase shorts - wait for a retracement toward " + str.tostring(retraceS, format.mintick))
+// ───────── Break-even: the next key level past entry (swing, 1H high/low, 1H/4H open, PDH/PDL, leg extreme) ─────────
+var float beLvl = na
+var string beName = ""
+var bool beDone = false
+beNext(int sd, float from) =>
+    float best = na
+    string nm = ""
+    vals = sd == 1 ? array.from(lastSwingHi, h1PrevH, h1Open, h4Open, pdh, bHi) : array.from(lastSwingLo, h1PrevL, h1Open, h4Open, pdl, sLo)
+    names = sd == 1 ? array.from("swing high", "prev 1H high", "1H open", "4H open", "PDH", "leg high") : array.from("swing low", "prev 1H low", "1H open", "4H open", "PDL", "leg low")
+    for i = 0 to array.size(vals) - 1
+        float v = array.get(vals, i)
+        if not na(v) and (sd == 1 ? v > from : v < from) and (na(best) or (sd == 1 ? v < best : v > best))
+            best := v
+            nm := array.get(names, i)
+    [best, nm]
+[beUpLvl, beUpNm] = beNext(1, close + beBuf * atr)
+[beDnLvl, beDnNm] = beNext(-1, close - beBuf * atr)
+// Continuation grade: strong BOS + fib pullback = B (4). + pullback taps this leg's 2FVG = A (5). + order block holds = A+ (6).
+snLongTap2 = lastBullFvgBar < bar_index and lastBullFvgBar == bar_index - bsBull2 and lastBullFvgBar >= bBosBar - 3 and low <= bFvgTop and high >= bFvgBot
+snShortTap2 = lastBearFvgBar < bar_index and lastBearFvgBar == bar_index - bsBear2 and lastBearFvgBar >= sBosBar - 3 and high >= sFvgBot and low <= sFvgTop
+snLongGrade  = math.min(6, 4 + (snLongTap2 ? 1 : 0) + (obLongConf ? 1 : 0) + (gLongOk ? 1 : 0) + (amdLongOk ? 1 : 0) + (crtLongOk ? 1 : 0) + (smtLongOk ? 1 : 0) + (tmLongOk ? 1 : 0) + (biasLongOk ? 1 : 0))
+snShortGrade = math.min(6, 4 + (snShortTap2 ? 1 : 0) + (obShortConf ? 1 : 0) + (gShortOk ? 1 : 0) + (amdShortOk ? 1 : 0) + (crtShortOk ? 1 : 0) + (smtShortOk ? 1 : 0) + (tmShortOk ? 1 : 0) + (biasShortOk ? 1 : 0))
+sniperLongTrig  = contLongTrig and (bLegSwept or useTrendLegs) and tf15 == 1 and tf60 == 1 and snLongGrade >= sniperMinScore
+sniperShortTrig = contShortTrig and (sLegSwept or useTrendLegs) and tf15 == -1 and tf60 == -1 and snShortGrade >= sniperMinScore
+// ───────── CISD (change in state of delivery) + CHoCH (change of character) ─────────
+var int msDir = 0
+var int lastChUBar = na
+var int lastChDBar = na
+bool chochUp = false
+bool chochDn = false
+if not na(lastSwingHi) and close > lastSwingHi and close[1] <= lastSwingHi and barstate.isconfirmed
+    if msDir == -1
+        chochUp := true
+        lastChUBar := bar_index
+    msDir := 1
+if not na(lastSwingLo) and close < lastSwingLo and close[1] >= lastSwingLo and barstate.isconfirmed
+    if msDir == 1
+        chochDn := true
+        lastChDBar := bar_index
+    msDir := -1
+lo20 = ta.lowest(low, 20)
+hi20 = ta.highest(high, 20)
+var float bearRunOpen = na
+var float bullRunOpen = na
+var float cisdUpLvl = na
+var float cisdDnLvl = na
+var int lastCiUBar = na
+var int lastCiDBar = na
+var float lastCiULvl = na
+var float lastCiDLvl = na
+bool cisdUp = false
+bool cisdDn = false
+bool isDnC = close < open
+bool isUpC = close > open
+if isDnC and not (close[1] < open[1])
+    bearRunOpen := open
+if isUpC and not (close[1] > open[1])
+    bullRunOpen := open
+if isDnC and low <= lo20
+    cisdUpLvl := bearRunOpen
+if isUpC and high >= hi20
+    cisdDnLvl := bullRunOpen
+if not na(cisdUpLvl) and close > cisdUpLvl and barstate.isconfirmed
+    cisdUp := true
+    lastCiUBar := bar_index
+    lastCiULvl := cisdUpLvl
+    cisdUpLvl := na
+if not na(cisdDnLvl) and close < cisdDnLvl and barstate.isconfirmed
+    cisdDn := true
+    lastCiDBar := bar_index
+    lastCiDLvl := cisdDnLvl
+    cisdDnLvl := na
+plotshape(cisdOn and cisdUp, "CISD up", shape.triangleup, location.belowbar, color.new(color.aqua, 0), text = "CISD", textcolor = color.aqua, size = size.tiny)
+plotshape(cisdOn and cisdDn, "CISD down", shape.triangledown, location.abovebar, color.new(color.fuchsia, 0), text = "CISD", textcolor = color.fuchsia, size = size.tiny)
+plotshape(cisdOn and chochUp, "CHoCH up", shape.labelup, location.belowbar, color.new(color.lime, 30), text = "CHoCH", textcolor = color.black, size = size.tiny)
+plotshape(cisdOn and chochDn, "CHoCH down", shape.labeldown, location.abovebar, color.new(color.red, 30), text = "CHoCH", textcolor = color.white, size = size.tiny)
+int ciDir = na(lastCiUBar) and na(lastCiDBar) ? 0 : nz(lastCiUBar, -1) > nz(lastCiDBar, -1) ? 1 : -1
+// ───────── Confluence engine: every factor KSC knows, scored for one direction ─────────
+engScore(int sd, float ePx, float stPx) =>
+    bool L = sd == 1
+    float rk = L ? ePx - stPx : stPx - ePx
+    float tg = L ? upTgt : dnTgt
+    array<bool> ok = array.from(
+         L ? (tf15 == 1 and tf60 == 1) : (tf15 == -1 and tf60 == -1),
+         bias == sd,
+         na(tg) or rk <= 0 or (L ? tg - ePx : ePx - tg) >= rk,
+         L ? (not na(lqLoSwBar) and bar_index - lqLoSwBar <= 30) : (not na(lqHiSwBar) and bar_index - lqHiSwBar <= 30),
+         na(dayEq) or (L ? ePx <= dayEq : ePx >= dayEq),
+         ciDir == sd,
+         msDir == sd,
+         L ? (not na(lastChUBar) and bar_index - lastChUBar <= 40) : (not na(lastChDBar) and bar_index - lastChDBar <= 40),
+         L ? smtLongOk : smtShortOk,
+         L ? crtLongOk : crtShortOk,
+         L ? amdLongOk : amdShortOk,
+         L ? obLongConf : obShortConf,
+         L ? snLongTap2 : snShortTap2,
+         L ? gLongOk : gShortOk,
+         L ? tmLongOk : tmShortOk,
+         L ? close > vwapV : close < vwapV,
+         L ? not extUp : not extDn)
+    int sc = 0
+    for vote in ok
+        sc += vote ? 1 : 0
+    sc
+exWick = input.bool(true, "Runner exit: wick rejection at the high/low of the move, only once a candle within 3 bars closes through that wick candle's low/high (after TP1)", group = "Display")
+exRev  = input.bool(true, "Runner exit: 5m trend flips against the trade (after TP1)", group = "Display")
+bool exOpp = exTr == "Opposite signal (CDX swing hold)"
+addColL = input.color(color.rgb(156, 39, 176), "Adds | BUY label and profit area", group = "Display")
+addColS = input.color(color.rgb(255, 152, 0), "Adds | SELL label and stop area", group = "Display")
+exBE = input.bool(false, "Always protect runner at TP1 (otherwise conditional)", group = "Display")
+tpOn = input.bool(true, "Common TP1, take half and trail the runner", group = "Display")
+tpAll  = input.float(0.9, "CDX-style TP1 (R)", minval = 0.25, step = 0.05, group = "Display")
+tpEach = input.bool(false, "Use each model's own TP1 (sweep reversal 3R, MTF/OTE/SHIFT/ZONE TP1 setting, engine target) instead of the single CDX TP1 above", group = "Display")
+[rn5L, rn5H, rn5D, qAlt5] = request.security(syminfo.tickerid, "5", [ta.lowest(low, 2)[1], ta.highest(high, 2)[1], f_dirP(3), mtPiv == 3 ? 0 : f_dirP(mtPiv)], lookahead = barmerge.lookahead_on)
+d5m = mtPiv == 3 ? rn5D : qAlt5
+f_swingQ(int leg) =>
+    float loP = ta.pivotlow(low, leg, leg)
+    float hiP = ta.pivothigh(high, leg, leg)
+    float olderLo = ta.valuewhen(not na(loP), loP, 1)
+    float olderHi = ta.valuewhen(not na(hiP), hiP, 1)
+    [loP[1] > olderLo[1] ? loP[1] : float(na), hiP[1] < olderHi[1] ? hiP[1] : float(na), time_close[1]]
+[qHL, qLH, qSwingAt] = request.security(syminfo.tickerid, exTr == "15m HL/LH" ? "15" : "5", f_swingQ(qLeg), lookahead = barmerge.lookahead_on)
+bool qSwingNew = not na(qSwingAt) and qSwingAt != qSwingAt[1]
+bool qFlipUp = nz(rn5D) == 1 and nz(rn5D[1]) != 1
+bool qFlipDown = nz(rn5D) == -1 and nz(rn5D[1]) != -1
+if barstate.isfirst and qHTF and timeframe.in_seconds() > (exTr == "15m HL/LH" ? 900 : 300)
+    runtime.error("Select a swing interval at least as long as your chart interval.")
+
+// ───────── Structure stops: every trade's stop goes past the protected swing low / high that invalidates it ─────────
+stOn   = input.bool(true, "Structure stops: every stop goes just past this chart's protected low (longs) / high (shorts)", group = "Display")
+stPv   = input.int(2, "Structure swing size (bars each side) on this chart", minval = 1, group = "Display")
+stCap  = input.float(6.0, "Skip the trade if the protected-low stop is wider than this many ATRs", minval = 1.0, step = 0.5, group = "Display")
+// protected low = the low that launched the last bullish break of structure (break it = structure is broken)
+// protected high = the high that launched the last bearish break of structure
+float sPH = ta.pivothigh(high, stPv, stPv)
+float sPL = ta.pivotlow(low, stPv, stPv)
+var float lastPH = na
+var int lastPHb = na
+var float lastPL = na
+var int lastPLb = na
+var float protLo = na
+var float protHi = na
+if not na(sPH)
+    lastPH := sPH
+    lastPHb := bar_index - stPv
+if not na(sPL)
+    lastPL := sPL
+    lastPLb := bar_index - stPv
+reOn   = input.bool(false, "Second-chance re-entry (skips the brain / timeframe / session gates): after a stop-out / break-even, re-enter once if structure breaks back in the trade's direction", group = "Display")
+reBars = input.int(20, "Re-entry window (bars after the stop-out)", minval = 3, group = "Display")
+beR = input.float(0.0, "Pre-TP1 break-even after a CLOSE at R (0 = off)", minval = 0, step = 0.05, group = grpD)
+qPad = input.int(0, "Pre-TP1 protection beyond entry (ticks)", minval = 0, group = grpD)
+bool stBosUp = not na(lastPH) and close > lastPH
+bool stBosDn = not na(lastPL) and close < lastPL
+bool qBOSUp = stBosUp and not stBosUp[1]
+bool qBOSDown = stBosDn and not stBosDn[1]
+if not na(lastPH) and close > lastPH
+    int nB = math.min(300, bar_index - lastPHb + 1)
+    float stM = low
+    for k = 0 to nB - 1
+        stM := math.min(stM, low[k])
+    protLo := stM
+    lastPH := na
+if not na(lastPL) and close < lastPL
+    int nB2 = math.min(300, bar_index - lastPLb + 1)
+    float stM2 = high
+    for k = 0 to nB2 - 1
+        stM2 := math.max(stM2, high[k])
+    protHi := stM2
+    lastPL := na
+if not na(protLo) and close < protLo
+    protLo := na
+if not na(protHi) and close > protHi
+    protHi := na
+float stAtr = nz(ta.atr(14), atr)
+// Distinct counters for each mode. Eligibility is frozen at the start of the bar.
+var array<int> qSessions = array.new_int(4, 0)
+if (inMyA and not inMyA[1]) or (inMyN and not inMyN[1])
+    array.fill(qSessions, 0)
+[cdL, cdH, srD1, srTrL, srTrH, qAlt1] = request.security(syminfo.tickerid, "1", [low[1], high[1], f_dirP(3), ta.lowest(low, 3)[1], ta.highest(high, 3)[1], mtPiv == 3 ? 0 : f_dirP(mtPiv)], lookahead = timeframe.in_seconds() > 60 ? barmerge.lookahead_off : barmerge.lookahead_on)
+d1m = mtPiv == 3 ? srD1 : qAlt1
+cfL = engScore(1, close, nz(protLo, low))
+cfS = engScore(-1, close, nz(protHi, high))
+int bsD = nz(tfD)
+int bs4 = nz(tf240)
+int bs1 = nz(tf60)
+int bsH = bsD + bs4
+int bDir = bsH > 0 ? 1 : bsH < 0 ? -1 : newsBias == "Bullish" ? 1 : newsBias == "Bearish" ? -1 : 0
+bool bStrong = bsD == bs4 and bs4 == bs1 and bs1 != 0
+int bxDir = bDir == 0 or bs1 == -bDir or (tf15 == -bDir and nz(rn5D) == -bDir) ? 0 : bDir
+bool inRg = rngMode != "Off" and close < gsUp and close > gsDn and math.abs(gsMid - gsMid[gsLook]) < 2 * gsTr * gsMult
+bool rgBlk = rngMode == "Break only" and inRg
+grpNW = "News and alerts"
+newsOn  = input.bool(true, "News blackout (no new signals in these ET windows)", group = grpNW)
+newsWin = input.string("0828-0835,0958-1003", "Blackout windows (ET)", group = grpNW)
+fomcDay = input.bool(false, "Also block 13:55-14:20 ET every day", group = grpNW)
+alMode  = input.string("Sweep reversal + OTE A+", "Alerts fire for", options = ["Sweep reversal + OTE A+", "OTE A+ only", "All OTE", "Everything"], group = grpNW)
+inNews = newsOn and (not na(time(timeframe.period, newsWin, "America/New_York")) or (fomcDay and not na(time(timeframe.period, "1355-1420", "America/New_York"))))
+bool srSessOk = (not onlyMine or inMyA or inMyN) and not inNews
+// Match each wick against levels known on its own bar, then remember that price.
+// Signed coordinates let support and resistance use the same bounds.
+f_zn(int sd) =>
+    bool L = sd == 1
+    var float level = na
+    var float wick = na
+    var int seen = na
+    float a = atr[1]
+    float x = L ? low : -high
+    float c = sd * close
+    if barstate.isconfirmed
+        if newDay or bar_index - seen > 2 or c <= level or x < level - 0.60 * a
+            level := na
+        float best = na
+        lv = L ? array.from(pdl, asiaLoDone, lonLoDone, nyLoDone, pmLoDone, onLoDone, lastSwingLo[1], swingLo, newDay ? na : dayLo[1]) : array.from(pdh, asiaHiDone, lonHiDone, nyHiDone, pmHiDone, onHiDone, lastSwingHi[1], swingHi, newDay ? na : dayHi[1])
+        for raw in lv
+            float v = sd * raw
+            if sd * close[1] >= v and c > v and x >= v - 0.60 * a and x <= v + 0.15 * a and (na(best) or math.abs(x - v) < math.abs(x - best))
+                best := v
+        if not na(best)
+            level := best
+            wick := x
+            seen := bar_index
+        else if not na(level)
+            wick := math.min(wick, x)
+        if c - level > 1.25 * a
+            level := na
+    [level * sd, wick * sd]
+[zLv, zExL] = f_zn(1)
+[zSv, zExS] = f_zn(-1)
+d3m = request.security(syminfo.tickerid, "3", f_dirP(3), lookahead = timeframe.in_seconds() > 180 ? barmerge.lookahead_off : barmerge.lookahead_on)
+// CDX-style experiment. D/4H/1H are confirmed EMA directions. 1m and 3m are prior closed structure.
+f_dx(int sd, bool loc) =>
+    bool L = sd == 1
+    bool aligned = bsD == sd and bs4 == sd
+    bool split = bsD * bs4 == -1
+    bool lower = srD1 == sd or d3m == sd
+    bool context = bs1 == sd and ((aligned and lower) or (not qStrict and split and srD1 == sd and d3m == sd))
+    float edge = L ? high - close : close - low
+    bool finish = rng > 0 and sd * (close - open) > 0 and edge <= 0.40 * rng
+    float wick = L ? low : high
+    float prev = L ? low[1] : high[1]
+    bool fastTap = (prev - emaFast[1]) * sd > 0 and (wick - emaFast[1]) * sd <= 0 and (close - emaFast[1]) * sd > 0
+    bool vwTap = (prev - vwapV[1]) * sd > 0 and (wick - vwapV[1]) * sd <= 0 and (close - vwapV[1]) * sd > 0
+    bool flip = L ? cisdUp or chochUp or stBosUp : cisdDn or chochDn or stBosDn
+    bool flow = msDir == sd and (close - vwapV) * sd > 0
+    bool tap = (fastTap or vwTap) and (flow or flip)
+    bool fresh = loc and (L ? low < low[1] or close > high[1] : high > high[1] or close < low[1])
+    bool ok = barstate.isconfirmed and context and finish and (L ? not extUp : not extDn)
+    [ok and (loc or tap or flip or flow), ok and (fresh or tap)]
+[qDxL, qPullL] = f_dx(1, obLongConf or (zOn and not na(zLv)))
+[qDxS, qPullS] = f_dx(-1, obShortConf or (zOn and not na(zSv)))
+// Routing data. Only typed object references and the small result arrays cross the evaluator boundary.
+type QSignal
+    string nm
+    bool goL
+    bool goS
+    float stopL
+    float stopS
+    float targetR
+    string why
+    float targetPx
+    bool sendAlert
+type QSettings
+    string qProfile
+    string qMode
+    string qAFilter
+    string qGuard
+    string exTr
+    string qRoom
+    int qPick
+    int qClock
+    int qRunClock
+    int qPad
+    int reBars
+    int minConf
+    int cfConf
+    int zAway
+    int maxTrades
+    int lockLosses
+    float beR
+    float candR
+    float stCap
+    float minTgt
+    float fRoomR
+    float tpAll
+    bool adOn
+    bool sesLock
+    bool qCD
+    bool qMore
+    bool exOpp
+    bool qClean
+    bool exBE
+    bool qHTF
+    bool exWick
+    bool exRev
+    bool qHold
+    bool beKey
+    bool candTr
+    bool biasOn
+    bool reOn
+    bool qTime
+    bool onlyMine
+    bool fwdTest
+    bool stOn
+    bool zOn
+    bool zStp
+    bool fRoom
+    bool requireOb
+    bool qSkipZR
+    bool tpOn
+    bool tpEach
+    color addColL
+    color addColS
+type QSnapshot
+    int bxDir
+    int qSwingAt
+    int cfL
+    int cfS
+    int ciDir
+    int lastCiUBar
+    int lastCiDBar
+    int msDir
+    float rn5L
+    float rn5H
+    float srTrL
+    float srTrH
+    float atr
+    float cdL
+    float cdH
+    float protLo
+    float protHi
+    float qHL
+    float qLH
+    float stAtr
+    float zLv
+    float zSv
+    float zExL
+    float zExS
+    float qMajorH
+    float qMajorL
+    float upTgt
+    float dnTgt
+    float dayEq
+    float rng
+    float vwapV
+    bool qFlipDown
+    bool qFlipUp
+    bool qBOSUp
+    bool qBOSDown
+    bool qSwingNew
+    bool stBosUp
+    bool stBosDn
+    bool inMyA
+    bool inMyN
+    bool inNews
+    bool srSessOk
+    bool obLongConf
+    bool obShortConf
+    bool rgBlk
+    bool inRg
+    bool bStrong
+    bool extUp
+    bool extDn
+    bool qDxL
+    bool qDxS
+    bool qExtra
+    bool qPullL
+    bool qPullS
+    bool joinL
+    bool joinS
+var QSettings qCfg = QSettings.new()
+var QSnapshot qBar = QSnapshot.new()
+var array<QSignal> qSignals = array.new<QSignal>()
+f_quality(int sd, bool nearLevel, int score, string gate) =>
+    bool L = sd == 1
+    bool drive = qBar.rng > 0 and sd * (close - open) >= 0.35 * qBar.rng and (L ? high - close : close - low) <= 0.35 * qBar.rng
+    bool turn = (L ? qBar.stBosUp : qBar.stBosDn) or (qBar.ciDir == sd and bar_index - (L ? qBar.lastCiUBar : qBar.lastCiDBar) <= 6)
+    bool trend = qBar.msDir == sd and sd * (close - qBar.vwapV) > 0 and (L ? not qBar.extUp : not qBar.extDn)
+    bool reaction = nearLevel and (drive or turn)
+    bool momentum = not nearLevel and drive and trend and score >= qCfg.zAway
+    gate == "CDX-style" ? (L ? qBar.qDxL : qBar.qDxS) : gate == "Control" or reaction or (gate == "Balanced" and momentum)
+// Counts from the first failing gate per confirmed tracker candidate, after model-specific filters.
+// 0 busy, 1 lock, 2 session, 3 news, 4 risk/range, 5 score, 6 mode/OB, 7 room, 8 admitted.
+// 9/10/11 are separate OTE first touches, reclaims and qualified OTE signals.
+var array<int> qCuts = array.new_int(18, 0)
+f_count(int i) =>
+    array.set(qCuts, i, array.get(qCuts, i) + 1)
+// Selected book. Runner causes 30..42, scratch causes 43..55. Replay and clocks 56..63.
+var array<float> gStat = array.new_float(64, 0.0)
+var array<float> qRows = array.new_float(19 * 4, 0.0)
+f_cellQ(int row, int col) => array.get(qRows, 4 * row + col)
+f_incQ(int k, float value) =>
+    array.set(qRows, k, array.get(qRows, k) + value)
+f_addQ(int i, float x) =>
+    array.set(gStat, i, array.get(gStat, i) + x)
+// 12-19 all N, winners' R, loss N, half-R loss N, loss MFE, loss risk, win N, absolute loss R.
+// 20-21 closed runners. 22-24 close BE replay. 25-27 peak R, give-back and combined R. 28-29 two and three R peaks.
+f_dg(float rk, float mx, float r, float runner, float shadow) =>
+    f_addQ(12, 1)
+    if r > 0.001
+        f_addQ(13, r)
+        f_addQ(18, 1)
+    else if r < -0.001
+        f_addQ(14, 1)
+        f_addQ(15, mx >= 0.5 * rk ? 1 : 0)
+        f_addQ(16, mx / rk)
+        f_addQ(17, rk)
+        f_addQ(19, -r)
+    if not na(runner)
+        f_addQ(20, 1)
+        f_addQ(21, runner)
+    if not na(shadow)
+        f_addQ(22, r < -0.001 and shadow >= -0.001 ? 1 : 0)
+        f_addQ(23, r > 0.001 and shadow < r - 0.001 ? 1 : 0)
+        f_addQ(24, shadow - r)
+f_tk(int row, float r) =>
+    int k = 4 * row
+    f_incQ(k, 1)
+    f_incQ(k + 1, r > 0.001 ? 1 : 0)
+    f_incQ(k + 2, r < -0.001 ? 1 : 0)
+    f_incQ(k + 3, r)
+f_reasonQ(int k) =>
+    switch k
+        1 => "TP1 guard"
+        2 => "chart structure"
+        3 => "1m candle"
+        4 => "bias candle"
+        5 => "HL/LH"
+        6 => "rolling"
+        7 => "wick"
+        8 => "5m flip"
+        9 => "opposite"
+        10 => "time"
+        11 => "BOS BE"
+        12 => "early guard"
+        => "initial"
+type QPos
+    int dr = 0
+    float e = na
+    float st = na
+    float rk = na
+    float tp = na
+    float t1E = na
+    bool hit = false
+    float mx = 0.0
+    int nb = na
+    string qName = ""
+    bool qAlert = false
+    bool qArm = false
+    float qShadow = na
+    box bxR = na
+    box bxP = na
+    line lnS = na
+    int rSd = 0
+    int rBar = na
+    bool curRe = false
+    bool lk = false
+    bool fRg = false
+    bool fCf = false
+    bool fRun = true
+    bool fZn = false
+    float wkLv = na
+    int wkBar = na
+    float usedLo = na
+    float usedHi = na
+    int stopKind = 0
+    int tpBar = na
+    int tpTime = na
+    bool armHalf = false
+    float simHalf = na
+f_closeQ(QPos pos, int book, int slot, bool active, float res, int cause, float exPx) =>
+    bool qAdd = slot >= 5
+    bool L = pos.dr == 1
+    bool isW = res > 0.001
+    bool flat = math.abs(res) <= 0.001
+    float runner = pos.hit ? (exPx - pos.e) * pos.dr / pos.rk : na
+    float peak = pos.hit ? math.max(pos.t1E, runner, pos.mx / pos.rk) : na
+    if not pos.lk
+        f_tk(14 + book, res)
+        if res < -0.001
+            array.set(qSessions, 2 + book, array.get(qSessions, 2 + book) + 1)
+        if active
+            f_tk(qAdd ? 6 : slot + 1, res)
+            f_tk(7, res)
+            f_tk(pos.fRg ? 8 : 16, res)
+            if pos.fCf
+                f_tk(9, res)
+            f_tk(pos.fZn ? 10 : 11, res)
+            if not qAdd
+                f_tk(12, res)
+            if (qCfg.qCD and book == 0 and qCfg.qMore ? pos.qName == "DX PULL" : slot == 4 and pos.fRg)
+                f_tk(13, res)
+            f_tk(qAdd ? 18 : 17, res)
+            f_dg(pos.rk, pos.mx, res, runner, pos.qShadow)
+            if pos.hit
+                f_addQ(25, peak)
+                f_addQ(26, peak - runner)
+                f_addQ(27, res)
+                f_addQ(28, peak >= 2 ? 1 : 0)
+                f_addQ(29, peak >= 3 ? 1 : 0)
+                f_addQ(30 + cause, 1)
+            if flat
+                f_addQ(43 + cause, 1)
+            if not na(pos.simHalf)
+                f_addQ(56, pos.simHalf > res + 0.001 ? 1 : 0)
+                f_addQ(57, pos.simHalf < res - 0.001 ? 1 : 0)
+                f_addQ(58, pos.simHalf - res)
+            if cause == 10 and not pos.hit
+                f_addQ(59, 1)
+                f_addQ(60, res)
+            if not pos.hit
+                f_addQ(61, res)
+    if active
+        string qResult = str.tostring(res, "#.##") + "R"
+        string meta = pos.qName + " | " + f_reasonQ(cause) + " @ " + str.tostring(exPx, format.mintick) + " | " + qResult
+        if pos.hit
+            meta += "\nRunner peak / exit / give-back " + str.tostring(peak, "#.##") + " / " + str.tostring(runner, "#.##") + " / " + str.tostring(peak - runner, "#.##") + "R"
+        label.new(bar_index, L ? high : low, (pos.lk ? "L " : "") + qResult, style = L ? label.style_label_down : label.style_label_up, color = color.new(isW ? color.teal : flat ? color.gray : color.red, 35), textcolor = color.white, size = size.tiny, tooltip = meta)
+    0
+// Stop provenance follows the last actual tightening. Only the active mode draws or alerts.
+trk(QPos pos, int book, int slot, bool active, bool lkN, QSignal sig, bool tL, bool tS) =>
+    string nm = slot == 3 and book == 0 and qBar.qExtra ? "DX PULL" : sig.nm
+    float sL = sig.stopL
+    float sS = sig.stopS
+    float modelTargetQ = sig.targetR
+    string why = sig.why
+    float tpPx = sig.targetPx
+    bool alertOn = sig.sendAlert
+    bool qAdd = slot >= 5
+    string gate = book == 1 ? qCfg.qAFilter : qCfg.qMode
+    bool isDX = gate == "CDX-style"
+    if barstate.isconfirmed and pos.dr != 0 and bar_index > pos.nb
+        bool L = pos.dr == 1
+        bool stopNow = L ? low <= pos.st : high >= pos.st
+        // A stop candle cannot establish an earlier favorable excursion from OHLC alone.
+        if not stopNow
+            pos.mx := math.max(pos.mx, L ? high - pos.e : pos.e - low)
+        // Replay a +0.50R close-to-entry stop alongside the live rules. No same-bar fills.
+        if pos.qArm and na(pos.qShadow) and (pos.e - pos.st) * pos.dr > 0 and (L ? low <= pos.e : high >= pos.e)
+            pos.qShadow := pos.hit ? 0.5 * pos.t1E : 0.0
+        // Fixed-entry replay for a +0.50R touch, risking only half from the next candle.
+        float halfPx = math.round_to_mintick(pos.e - pos.dr * 0.50 * pos.rk)
+        if pos.armHalf and na(pos.simHalf) and (halfPx - pos.st) * pos.dr > 0 and (L ? low <= halfPx : high >= halfPx)
+            float hr = (halfPx - pos.e) * pos.dr / pos.rk
+            pos.simHalf := pos.hit ? 0.5 * (pos.t1E + hr) : hr
+        if active
+            box.set_right(pos.bxR, bar_index)
+            if L
+                box.set_top(pos.bxP, pos.e + pos.mx)
+            else
+                box.set_bottom(pos.bxP, pos.e - pos.mx)
+        float res = na
+        bool tp1Now = false
+        float stB = pos.st
+        int cause = pos.stopKind
+        float exPx = pos.st
+        bool oppX = qCfg.exOpp and (L ? tS : tL)
+        bool preTimeout = qCfg.qClock > 0 and bar_index - pos.nb >= qCfg.qClock
+        bool runTimeout = qCfg.qRunClock > 0 and bar_index - pos.tpBar >= qCfg.qRunClock
+        if stopNow
+            float rStop = (pos.st - pos.e) * pos.dr / pos.rk
+            res := pos.hit ? 0.5 * (pos.t1E + rStop) : rStop
+        else if not pos.hit
+            if oppX
+                res := (close - pos.e) * pos.dr / pos.rk
+                exPx := close
+                cause := 9
+            else if L ? high >= pos.tp : low <= pos.tp
+                pos.hit := true
+                tp1Now := true
+                pos.tpBar := bar_index
+                pos.tpTime := time_close
+                if (qCfg.qClean or qCfg.exBE or not pos.fRun) and (pos.e - pos.st) * pos.dr > 0
+                    pos.st := pos.e
+                    pos.stopKind := 1
+            else if preTimeout
+                res := (close - pos.e) * pos.dr / pos.rk
+                exPx := close
+                cause := 10
+            else
+                float closeGain = (close - pos.e) * pos.dr
+                if closeGain >= 0.50 * pos.rk
+                    pos.qArm := true
+                if pos.mx >= 0.50 * pos.rk
+                    pos.armHalf := pos.armHalf or (close - halfPx) * pos.dr > 0
+                    float guard = qCfg.qGuard == "Half risk" ? halfPx : pos.e
+                    if qCfg.qGuard != "Off" and (guard - pos.st) * pos.dr > 0 and (close - guard) * pos.dr > 0
+                        pos.st := guard
+                        pos.stopKind := 12
+                float protect = pos.e + pos.dr * qCfg.qPad * syminfo.mintick
+                if qCfg.beR > 0 and closeGain >= qCfg.beR * pos.rk and (close - protect) * pos.dr > 0 and (protect - pos.st) * pos.dr > 0
+                    pos.st := protect
+                    pos.stopKind := 12
+        else
+            bool t5 = qCfg.exTr == "5m (holds the move)"
+            if not qCfg.qHTF and qCfg.exTr != "Structure (HH/HL)" and not qCfg.exOpp
+                float rolling = L ? (t5 ? qBar.rn5L : qBar.srTrL) : (t5 ? qBar.rn5H : qBar.srTrH)
+                if (rolling - pos.st) * pos.dr > 0 and (close - rolling) * pos.dr > 0
+                    pos.st := rolling
+                    pos.stopKind := 6
+            float spanQ = high - low
+            bool wickX = not qCfg.qClean and not qCfg.exOpp and qCfg.exWick and spanQ >= 0.8 * qBar.atr and (L ? high - math.max(open, close) >= 0.6 * spanQ and high >= pos.e + pos.mx - syminfo.mintick : math.min(open, close) - low >= 0.6 * spanQ and low <= pos.e - pos.mx + syminfo.mintick)
+            bool revX = not qCfg.qClean and not qCfg.exOpp and qCfg.exRev and (L ? qBar.qFlipDown : qBar.qFlipUp)
+            bool wkConf = not qCfg.qClean and not na(pos.wkBar) and bar_index > pos.wkBar and bar_index - pos.wkBar <= 3 and (L ? close < pos.wkLv : close > pos.wkLv)
+            if wkConf or revX or oppX or runTimeout
+                res := 0.5 * (pos.t1E + (close - pos.e) * pos.dr / pos.rk)
+                cause := oppX ? 9 : wkConf ? 7 : revX ? 8 : 10
+                exPx := close
+            else if wickX
+                pos.wkLv := L ? low : high
+                pos.wkBar := bar_index
+        bool overlayOK = pos.hit ? not qCfg.qClean : not qCfg.qHold
+        if na(res) and overlayOK and qCfg.beKey and (L ? pos.st < pos.e : pos.st > pos.e) and (L ? qBar.qBOSUp : qBar.qBOSDown)
+            pos.st := pos.e
+            pos.stopKind := 11
+        bool candleOn = qCfg.candTr and pos.mx >= (pos.fRg ? 0.5 : qCfg.candR) * pos.rk
+        if na(res) and overlayOK and (candleOn or (qCfg.biasOn and not pos.fCf and qBar.bxDir != pos.dr))
+            float cdS = L ? qBar.cdL - 2 * syminfo.mintick : qBar.cdH + 2 * syminfo.mintick
+            if (cdS - pos.st) * pos.dr > 0 and (close - cdS) * pos.dr > 0
+                pos.st := cdS
+                pos.stopKind := candleOn ? 3 : 4
+        bool chartTrail = pos.hit ? qCfg.exTr == "Structure (HH/HL)" : not qCfg.qHold and (qCfg.exTr == "Structure (HH/HL)" or qCfg.qHTF)
+        if na(res) and chartTrail
+            float sNew = L ? qBar.protLo - 2 * syminfo.mintick : qBar.protHi + 2 * syminfo.mintick
+            bool fresh = L ? na(pos.usedLo) or qBar.protLo != pos.usedLo : na(pos.usedHi) or qBar.protHi != pos.usedHi
+            if fresh and (sNew - pos.st) * pos.dr > 0 and (close - sNew) * pos.dr > 0
+                pos.st := sNew
+                pos.usedLo := qBar.protLo
+                pos.usedHi := qBar.protHi
+                pos.stopKind := 2
+        // Use a swing only after its confirmation and only if it confirmed after TP1.
+        if na(res) and pos.hit and qCfg.qHTF and qBar.qSwingNew and qBar.qSwingAt > pos.tpTime
+            float trail = (L ? qBar.qHL : qBar.qLH) - pos.dr * 2 * syminfo.mintick
+            if (trail - pos.st) * pos.dr > 0 and (close - trail) * pos.dr > 0
+                pos.st := trail
+                pos.stopKind := 5
+        if active and na(res) and (pos.st != stB or tp1Now)
+            line.set_color(pos.lnS, color.yellow)
+        if active and na(res) and pos.qAlert and not pos.lk and (tp1Now or pos.st != stB)
+            alert("KSC " + qCfg.qProfile + " " + pos.qName + (L ? " LONG " : " SHORT ") + (tp1Now ? "TP1 " + str.tostring(pos.tp, format.mintick) + " hit: take half off, stop to " : "trail: move stop to ") + str.tostring(pos.st, format.mintick), alert.freq_once_per_bar_close)
+        if active
+            line.set_x2(pos.lnS, bar_index)
+            if na(res)
+                line.set_y1(pos.lnS, pos.st)
+                line.set_y2(pos.lnS, pos.st)
+            box.set_text(pos.bxP, (not na(res) ? "ran +" : pos.hit ? "TP1 | +" : "+") + str.tostring(pos.mx / pos.rk, "#.#") + "R")
+        if not na(res)
+            f_closeQ(pos, book, slot, active, res, cause, exPx)
+            if not pos.hit and res < 0.001 and not pos.curRe
+                pos.rSd := L ? 1 : -1
+                pos.rBar := bar_index
+            else
+                pos.rSd := 0
+            pos.dr := 0
+    bool opened = false
+    bool reL = qCfg.reOn and pos.rSd == 1 and qBar.stBosUp and barstate.isconfirmed and bar_index > pos.rBar and bar_index - pos.rBar <= qCfg.reBars
+    bool reS = qCfg.reOn and pos.rSd == -1 and qBar.stBosDn and barstate.isconfirmed and bar_index > pos.rBar and bar_index - pos.rBar <= qCfg.reBars
+    if pos.rSd != 0 and bar_index - pos.rBar > qCfg.reBars
+        pos.rSd := 0
+    bool qCandidate = barstate.isconfirmed and (tL or tS or reL or reS)
+    bool qTimed = qCfg.qTime or not (nm == "SHIFT" or nm == "ZONE" or nm == "DX PULL")
+    int qSkip = pos.dr != 0 ? 0 : lkN ? 1 : qTimed and qCfg.onlyMine and not (qBar.inMyA or qBar.inMyN) ? 2 : qTimed and qBar.inNews ? 3 : -1
+    if active and qCandidate and qSkip >= 0
+        f_count(qSkip)
+    if qCandidate and (qSkip == -1 or (qSkip == 1 and qCfg.fwdTest and (not qTimed or qBar.srSessOk)))
+        bool isRe = not (tL or tS)
+        int sd = tL ? 1 : tS ? -1 : reL ? 1 : -1
+        float s0 = tL ? sL : tS ? sS : sd == 1 ? nz(qBar.protLo, low) - 2 * syminfo.mintick : nz(qBar.protHi, high) + 2 * syminfo.mintick
+        float px = close
+        bool stOk = true
+        if qCfg.stOn
+            float minD = 0.3 * qBar.stAtr
+            float pv = sd == 1 ? qBar.protLo : qBar.protHi
+            if not na(pv) and (sd == 1 ? pv < px : pv > px)
+                s0 := sd == 1 ? pv - 2 * syminfo.mintick : pv + 2 * syminfo.mintick
+            if (sd == 1 ? px - s0 : s0 - px) < minD
+                s0 := px - sd * minD
+            stOk := math.abs(px - s0) <= qCfg.stCap * qBar.stAtr
+        float zLv0 = sd == 1 ? qBar.zLv : qBar.zSv
+        bool atZ = qCfg.zOn and not na(zLv0)
+        if atZ and qCfg.zStp
+            float zs = sd == 1 ? qBar.zExL - 2 * syminfo.mintick : qBar.zExS + 2 * syminfo.mintick
+            if (sd == 1 ? zs > s0 and zs < px - 0.3 * qBar.stAtr : zs < s0 and zs > px + 0.3 * qBar.stAtr)
+                s0 := zs
+        float r0 = sd == 1 ? px - s0 : s0 - px
+        bool ob = sd == 1 ? qBar.obLongConf : qBar.obShortConf
+        float majorPx = sd == 1 ? qBar.qMajorH : qBar.qMajorL
+        float allPx = sd == 1 ? qBar.upTgt : qBar.dnTgt
+        float room = ((qCfg.qRoom == "Major only" ? majorPx : allPx) - px) * sd
+        int sc = sd == 1 ? qBar.cfL : qBar.cfS
+        if isDX or book == 1
+            // Replace the provisional room vote with a known, risk-checked one.
+            float proxyR = (px - (sd == 1 ? nz(qBar.protLo, low) : nz(qBar.protHi, high))) * sd
+            float dWall = (allPx - px) * sd
+            sc -= na(allPx) or proxyR <= 0 or dWall >= proxyR ? 1 : 0
+            sc += dWall >= r0 and r0 > 0 ? 1 : 0
+            if book == 1 and na(qBar.dayEq)
+                sc -= 1
+        int floorSc = math.max(isDX or book == 1 ? 3 : 0, qCfg.minConf, qCfg.biasOn and qBar.bxDir != sd ? qCfg.cfConf : 0)
+        float minRoom = math.max(qCfg.minTgt, qCfg.fRoom and qCfg.qRoom != "Model only" ? math.max(qCfg.fRoomR, qCfg.tpAll) * r0 : 0.0)
+        bool passQ = f_quality(sd, atZ or ob, sc, gate) and (not qCfg.requireOb or ob)
+        bool qRisk = r0 > 0 and stOk and not qBar.rgBlk and not (book == 0 and qCfg.qSkipZR and slot == 4 and qBar.inRg)
+        int cut = not qRisk ? 4 : sc < floorSc ? 5 : not passQ ? 6 : not na(room) and room < minRoom ? 7 : 8
+        if active and not lkN
+            f_count(cut)
+        if cut == 8
+            pos.curRe := isRe
+            pos.rSd := 0
+            pos.qName := nm
+            pos.qAlert := alertOn
+            pos.qArm := false
+            pos.qShadow := na
+            pos.armHalf := false
+            pos.simHalf := na
+            pos.stopKind := 0
+            pos.tpBar := na
+            pos.tpTime := na
+            if not lkN and not qAdd
+                array.set(qSessions, book, array.get(qSessions, book) + 1)
+            pos.wkLv := na
+            pos.wkBar := na
+            pos.usedLo := qBar.protLo
+            pos.usedHi := qBar.protHi
+            pos.dr := sd
+            pos.lk := lkN
+            pos.e := px
+            pos.st := s0
+            pos.rk := r0
+            pos.tp := qCfg.tpOn and not qCfg.tpEach ? px + sd * qCfg.tpAll * r0 : isRe ? px + sd * math.max(1.0, nz(pos.t1E, 1.0)) * r0 : not na(tpPx) ? tpPx : px + sd * modelTargetQ * r0
+            pos.t1E := (pos.tp - px) * sd / r0
+            pos.hit := false
+            pos.mx := 0.0
+            pos.nb := bar_index
+            opened := true
+            pos.fRg := qBar.inRg
+            pos.fZn := atZ
+            pos.fCf := qCfg.biasOn and qBar.bxDir != sd
+            pos.fRun := not qCfg.biasOn or (qBar.bStrong and qBar.bxDir == sd)
+            if active
+                string marks = (ob ? " OB" : "") + (atZ ? " LV" : "") + (pos.fRg ? " RG" : "") + (pos.fCf ? " CF" : "")
+                string tt = qCfg.qProfile + " " + nm + (sd == 1 ? " LONG " : " SHORT ") + syminfo.ticker + " @ " + str.tostring(px, format.mintick) + marks + " " + str.tostring(sc) + "/17" + why
+                tt := tt + "\nSL " + str.tostring(s0, format.mintick) + " ($" + str.tostring(r0 * syminfo.pointvalue, "#.##") + "/contract) | TP1 " + str.tostring(pos.tp, format.mintick) + " | " + str.tostring(pos.t1E, "#.##") + "R"
+                color qTint = qAdd ? (sd == 1 ? qCfg.addColL : qCfg.addColS) : sd == 1 ? color.teal : color.red
+                string qLbl = (lkN ? "LOCKED " : "") + (sd == 1 ? "▲ " : "▼ ") + nm + (isRe ? " 2nd" : "") + " " + str.tostring(sc) + marks
+                label.new(bar_index, sd == 1 ? low : high, qLbl, style = sd == 1 ? label.style_label_up : label.style_label_down, color = qTint, textcolor = color.white, size = size.tiny, tooltip = tt)
+                color slCol = qAdd ? qCfg.addColS : color.red
+                color tpCol = qAdd ? qCfg.addColL : color.lime
+                pos.bxR := box.new(bar_index, math.max(px, s0), bar_index + 1, math.min(px, s0), border_color = color.new(slCol, 60), bgcolor = color.new(slCol, 82))
+                pos.bxP := box.new(bar_index, px, bar_index + 1, px, border_color = color.new(tpCol, 50), bgcolor = color.new(tpCol, 80), text_size = size.small, text_color = color.white)
+                pos.lnS := line.new(bar_index, s0, bar_index + 1, s0, color = slCol)
+                line.new(bar_index, pos.tp, bar_index + 30, pos.tp, color = tpCol, style = line.style_dotted)
+                if alertOn and not lkN
+                    alert("KSC " + tt, alert.freq_once_per_bar_close)
+    opened
+// ───────── SWEEP REVERSAL (separate setup, own trade tracking - does not change the main engine's trades) ─────────
+grpSR = "Sweep reversal"
+srOn    = input.bool(true, "Sweep reversal: key level swept -> CISD -> displacement FVG -> pullback entry", group = grpSR)
+srWin   = input.int(30, "Max bars from sweep to entry", minval = 5, group = grpSR)
+srRoom  = input.float(0.0, "Need room to next liquidity (R)", step = 0.25, group = grpSR)
+srFast  = input.bool(true, "Fast mode: enter on the CISD / CHoCH candle close after a sweep (CDX-style). Off = wait for the FVG pullback", group = grpSR)
+srT1R   = input.float(3.0, "Sweep reversal TP1 (R), half off, runner trails 1m structure (3R tested best on MNQ + MGC)", step = 0.25, group = grpSR)
+srMajor = input.bool(false, "Only sweeps of session / prior-day levels (off = also swing highs/lows)", group = grpSR)
+var int srLB = na
+var bool srLMj = false
+var bool srSMj = false
+var float srLLo = na
+var bool srLCi = false
+var bool srLCh = false
+var bool srL2 = false
+var float srLFT = na
+var float srLFB = na
+var int srLFBar = na
+var int srSB = na
+var float srSHi = na
+var bool srSCi = false
+var bool srSCh = false
+var bool srS2 = false
+var float srSFT = na
+var float srSFB = na
+var int srSFBar = na
+// long side: sweep of a key low (wick under, close back above)
+if srOn and (srMajor ? majorBullSweep : bullSweep) and barstate.isconfirmed and (na(srLB) or low < srLLo or bar_index - srLB > srWin)
+    srLB := bar_index
+    srLLo := low
+    srLMj := majorBullSweep
+    srLCi := false
+    srLCh := false
+    srL2 := false
+    srLFT := na
+    srLFB := na
+    srLFBar := na
+if not na(srLB)
+    if bar_index - srLB > srWin or close < srLLo
+        srLB := na
+    else if bar_index > srLB
+        if cisdUp
+            srLCi := true
+        if chochUp
+            srLCh := true
+        if bull2Fvg
+            srL2 := true
+        if bullFvg and close > open
+            srLFT := low
+            srLFB := high[2]
+            srLFBar := bar_index
+if srOn and (srMajor ? majorBearSweep : bearSweep) and barstate.isconfirmed and (na(srSB) or high > srSHi or bar_index - srSB > srWin)
+    srSB := bar_index
+    srSHi := high
+    srSMj := majorBearSweep
+    srSCi := false
+    srSCh := false
+    srS2 := false
+    srSFT := na
+    srSFB := na
+    srSFBar := na
+if not na(srSB)
+    if bar_index - srSB > srWin or close > srSHi
+        srSB := na
+    else if bar_index > srSB
+        if cisdDn
+            srSCi := true
+        if chochDn
+            srSCh := true
+        if bear2Fvg
+            srS2 := true
+        if bearFvg and close < open
+            srSFT := low[2]
+            srSFB := high
+            srSFBar := bar_index
+srLReady = not na(srLB) and srLCi and not na(srLFT)
+srSReady = not na(srSB) and srSCi and not na(srSFB)
+srLongTrig  = srOn and srSessOk and barstate.isconfirmed and not na(srLB) and close > open and (srFast ? bar_index > srLB and (cisdUp or chochUp) : srLReady and bar_index > srLFBar and low <= srLFT and close >= srLFB)
+srShortTrig = srOn and srSessOk and barstate.isconfirmed and not na(srSB) and close < open and (srFast ? bar_index > srSB and (cisdDn or chochDn) : srSReady and bar_index > srSFBar and high >= srSFB and close <= srSFT)
+float srStL = srLLo - bufferTicks * syminfo.mintick
+float srStS = srSHi + bufferTicks * syminfo.mintick
+htOn = input.bool(true, "Require both 1m and 3m structure for Sweep, OTE and Engine on seconds charts", group = grpSR)
+adOn = input.bool(false, "Show continuation adds (scored separately from main trades)", group = grpSR)
+bool secTF = timeframe.in_seconds() < 60
+htL = not htOn or not secTF or (nz(srD1) == 1 and nz(d3m) == 1)
+htS = not htOn or not secTF or (nz(srD1) == -1 and nz(d3m) == -1)
+srPrec = input.bool(true, "Precision filter (2-yr tested on 3m, MNQ + MGC): major-level sweep + CHoCH, or 5m + 15m trend agree", group = grpSR)
+srD5 = rn5D
+// The original six deciding factors, without the extra 22-factor mask.
+brMin = input.int(2, "Core confluences required (out of 6)", minval = 0, maxval = 6, group = grpSR)
+f_core(int sd, bool major) =>
+    bool L = sd == 1
+    (major ? 1 : 0) + (srD5 == sd and srD15 == sd ? 1 : 0) + (sd * (close - vwapV) > 0 ? 1 : 0) + ((L ? tmLongOk : tmShortOk) ? 1 : 0) + (bias == sd ? 1 : 0) + ((L ? gLongOk : gShortOk) ? 1 : 0)
+brCoreL = f_core(1, not na(srLB) and srLMj)
+brCoreS = f_core(-1, not na(srSB) and srSMj)
+bgAll = input.bool(true, "Brain gate on every model: OTE, MTF and trend/sniper trades also need the brain's core confluences + momentum side", group = grpSR)
+brMom = input.bool(true, "Brain: momentum side only (longs above the day's 0.5, shorts below) - 2-yr tested, beat discount/premium in both markets", group = grpSR)
+bgL = not bgAll or (brCoreL >= brMin and (not brMom or (not na(dayEq) and close > dayEq)))
+bgS = not bgAll or (brCoreS >= brMin and (not brMom or (not na(dayEq) and close < dayEq)))
+bool srGoL = srLongTrig and brCoreL >= brMin and (not brMom or (not na(dayEq) and close > dayEq)) and (not srPrec or (srLMj and chochUp) or (nz(srD5) == 1 and nz(srD15) == 1)) and close - srStL > 0 and (maxStopPts <= 0 or close - srStL <= maxStopPts) and (na(upTgt) or upTgt - close >= srRoom * (close - srStL))
+bool srGoS = srShortTrig and brCoreS >= brMin and (not brMom or (not na(dayEq) and close < dayEq)) and (not srPrec or (srSMj and chochDn) or (nz(srD5) == -1 and nz(srD15) == -1)) and srStS - close > 0 and (maxStopPts <= 0 or srStS - close <= maxStopPts) and (na(dnTgt) or close - dnTgt >= srRoom * (srStS - close))
+string srWhy = "\nswept " + str.tostring(srGoL ? srLLo : srSHi, format.mintick) + (srFast ? " -> CISD/CHoCH flip" : " -> CISD -> FVG pullback") + ((srGoL ? srLCh : srSCh) ? " + CHoCH" : "") + ((srGoL ? smtLongOk : smtShortOk) ? " + SMT" : "")
+srWhy := srWhy + "\nCore " + str.tostring(srGoL ? brCoreL : brCoreS) + "/6"
+if srLongTrig
+    srLB := na
+if srShortTrig
+    srSB := na
+// ───────── MTF LADDER: 15m / 5m / 1m set direction, 30s structure break is the signal, entry on seconds when price respects the order block ─────────
+mtOn = input.bool(true, "Use confirmed MTF break for OTE", group = grpMT)
+mtSigTf = input.timeframe("30S", "Signal timeframe", group = grpMT)
+mtNeed = input.int(3, "Timeframes that must agree (of 30s, 1m, 5m, 15m)", minval = 1, maxval = 4, group = grpMT)
+mtExp  = input.int(15, "Signal stays valid for (minutes)", minval = 1, group = grpMT)
+mtRoom = input.float(1.5, "Need room to next liquidity (R)", step = 0.25, group = grpMT)
+mtT1R = input.float(1.0, "Model TP1 in R for OTE, SHIFT and ZONE", step = 0.25, minval = 0.25, group = grpMT)
+otOn = input.bool(true, "OTE entry at the close of the first directional reclaim", group = grpMT)
+otLvl  = input.float(0.79, "OTE level of the signal leg", step = 0.01, minval = 0.5, maxval = 0.95, group = grpMT)
+chopOn = input.bool(true, "Chop filter: skip OTE when 30s structure keeps flipping", group = grpMT)
+chopN  = input.int(3, "Chop = this many 30s flips", minval = 2, group = grpMT)
+chopMin = input.int(15, "... within this many minutes", minval = 1, group = grpMT)
+mtValid = mtOn and timeframe.isseconds and timeframe.in_seconds() <= timeframe.in_seconds(mtSigTf)
+[d30, tU30, tD30, og30L, og30S, sigHi, sigLo, sigEnd] = request.security(syminfo.tickerid, mtSigTf, f_structP(mtPiv), lookahead = timeframe.in_seconds() > timeframe.in_seconds(mtSigTf) ? barmerge.lookahead_off : barmerge.lookahead_on)
+chU30 = not na(tU30) and tU30 != nz(tU30[1], -1) and d30 == 1 and not barstate.isfirst
+chD30 = not na(tD30) and tD30 != nz(tD30[1], -1) and d30 == -1 and not barstate.isfirst
+int agL = (d30 == 1 ? 1 : 0) + (d1m == 1 ? 1 : 0) + (d5m == 1 ? 1 : 0) + (d15m == 1 ? 1 : 0)
+int agS = (d30 == -1 ? 1 : 0) + (d1m == -1 ? 1 : 0) + (d5m == -1 ? 1 : 0) + (d15m == -1 ? 1 : 0)
+int chopBars = mtValid ? math.max(1, math.round(chopMin * 60 / timeframe.in_seconds())) : 1
+float flips = math.sum(nz(d30) != nz(d30[1]) ? 1.0 : 0.0, chopBars)
+bool isChop = chopOn and flips >= chopN
+var int otDir = 0
+var float otOrg = na
+var float otX = na
+var int otStart = na
+if barstate.isconfirmed and mtValid and otOn and (chU30 or chD30)
+    otDir := chU30 ? 1 : -1
+    otOrg := chU30 ? og30L : og30S
+    otX := chU30 ? sigHi : sigLo
+    otStart := sigEnd
+if newDay or na(otOrg) or time - otStart >= mtExp * 60000 or (otX - otOrg) * otDir <= 0
+    otDir := 0
+// Freeze the level first. Current extremes can only change the NEXT bar's reference.
+float otLim = math.round_to_mintick(otX + otLvl * (otOrg - otX))
+bool otTouch = barstate.isconfirmed and otDir != 0 and (otDir == 1 ? low <= otLim : high >= otLim)
+bool otReclaim = otTouch and (close - otLim) * otDir > 0 and (close - open) * otDir > 0
+bool otBuy = otDir == 1
+float otWall = otBuy ? upTgt : dnTgt
+float otRisk = (close - otOrg) * otDir + bufferTicks * syminfo.mintick
+bool otRoomOk = na(otWall) or (otWall - close) * otDir >= mtRoom * otRisk
+int otFail = (otBuy ? agL : agS) < mtNeed ? 12 : not srSessOk ? 13 : isChop ? 14 : not otRoomOk ? 15 : not (otBuy ? bgL : bgS) ? 16 : not (otBuy ? htL : htS) ? 17 : 11
+bool otL = otReclaim and otBuy and otFail == 11
+bool otS = otReclaim and not otBuy and otFail == 11
+if otTouch
+    f_count(9)
+    if otReclaim
+        f_count(10)
+        f_count(otFail)
+float otStL = otOrg - bufferTicks * syminfo.mintick
+float otStS = otOrg + bufferTicks * syminfo.mintick
+bool otAp = (otL ? agL : agS) == 4
+string otWhy = "\nRetrace " + str.tostring(otLim, format.mintick) + " reclaimed on close"
+if barstate.isconfirmed
+    if otTouch
+        otDir := 0
+    else if otDir == 1
+        otX := math.max(otX, high)
+    else if otDir == -1
+        otX := math.min(otX, low)
+if dir == 0 and na(result) and canTrade
+    int side = 0
+    float s = na
+    float ePrice = close
+    if useSniper
+        if allowLongs and sniperLongTrig
+            side := 1
+            sigName := bLegSwept ? "KSC SNIPER LONG " : "KSC TREND LONG "
+            sigScore := snLongGrade
+            // Stop under structure: below the order block if it held, otherwise below the pullback swing low
+            s := (obLongConf and not na(obBBot) ? math.min(obBBot, protLowL) : protLowL) - bufferTicks * syminfo.mintick
+            bullLeg := reEntry
+        else if sniperShortTrig
+            side := -1
+            sigName := sLegSwept ? "KSC SNIPER SHORT " : "KSC TREND SHORT "
+            sigScore := snShortGrade
+            s := (obShortConf and not na(obSTop) ? math.max(obSTop, protHighS) : protHighS) + bufferTicks * syminfo.mintick
+            bearLeg := reEntry
+        else if allowLongs and manipLongTrig
+            side := 1
+            sigName := "KSC MANIP LONG "
+            sigScore := math.min(6, 5 + (smtLongOk or crtLongOk or gLongOk ? 1 : 0))
+            s := math.min(mExt, low) - bufferTicks * syminfo.mintick
+            isTdEntry := true
+            manipUsed := amdBar
+        else if manipShortTrig
+            side := -1
+            sigName := "KSC MANIP SHORT "
+            sigScore := math.min(6, 5 + (smtShortOk or crtShortOk or gShortOk ? 1 : 0))
+            s := math.max(mExt, high) + bufferTicks * syminfo.mintick
+            isTdEntry := true
+            manipUsed := amdBar
+        else if allowLongs and tdOpenL and not extUp
+            side := 1
+            sigName := "KSC OPEN LONG "
+            sigScore := killLongScore
+            s := dipLo - bufferTicks * syminfo.mintick
+            isTdEntry := true
+        else if tdOpenS and not extDn
+            side := -1
+            sigName := "KSC OPEN SHORT "
+            sigScore := killShortScore
+            s := popHi + bufferTicks * syminfo.mintick
+            isTdEntry := true
+        else if allowLongs and tdShallowL and not extUp
+            side := 1
+            sigName := "KSC TD PULLBACK LONG "
+            sigScore := math.min(6, 5 + (obLongConf or snLongTap2 or gLongOk or amdLongOk or crtLongOk or smtLongOk or tmLongOk or biasLongOk ? 1 : 0))
+            s := protLowL - bufferTicks * syminfo.mintick
+            isTdEntry := true
+            tdShLegL := bBosBar
+        else if tdShallowS and not extDn
+            side := -1
+            sigName := "KSC TD PULLBACK SHORT "
+            sigScore := math.min(6, 5 + (obShortConf or snShortTap2 or gShortOk or amdShortOk or crtShortOk or smtShortOk or tmShortOk or biasShortOk ? 1 : 0))
+            s := protHighS + bufferTicks * syminfo.mintick
+            isTdEntry := true
+            tdShLegS := sBosBar
+        else if allowLongs and tdRetestL and not extUp
+            side := 1
+            sigName := "KSC TD RETEST LONG "
+            sigScore := math.min(6, 5 + (obLongConf or gLongOk or amdLongOk or crtLongOk or smtLongOk or tmLongOk or biasLongOk ? 1 : 0))
+            s := math.min(protLowL, low) - bufferTicks * syminfo.mintick
+            isTdEntry := true
+            tdRtLegL := bBosBar
+        else if tdRetestS and not extDn
+            side := -1
+            sigName := "KSC TD RETEST SHORT "
+            sigScore := math.min(6, 5 + (obShortConf or gShortOk or amdShortOk or crtShortOk or smtShortOk or tmShortOk or biasShortOk ? 1 : 0))
+            s := math.max(protHighS, high) + bufferTicks * syminfo.mintick
+            isTdEntry := true
+            tdRtLegS := sBosBar
+    else if allowLongs and killLongTrig and killLongScore >= killMinScore
+        side := 1
+        sigName := "KSC OPEN LONG "
+        sigScore := killLongScore
+        s := dipLo - bufferTicks * syminfo.mintick
+    else if killShortTrig and killShortScore >= killMinScore
+        side := -1
+        sigName := "KSC OPEN SHORT "
+        sigScore := killShortScore
+        s := popHi + bufferTicks * syminfo.mintick
+    else if allowLongs and not na(pLong) and bar_index > pLongBar and low <= pLong
+        side := 1
+        sigName := "KSC DISP LONG "
+        sigScore := dispLongScore
+        s := pLongStop
+        ePrice := pLong
+        limitFill := true
+        pLong := na
+    else if not na(pShort) and bar_index > pShortBar and high >= pShort
+        side := -1
+        sigName := "KSC DISP SHORT "
+        sigScore := dispShortScore
+        s := pShortStop
+        ePrice := pShort
+        limitFill := true
+        pShort := na
+    else if allowLongs and ((longTrig and math.max(longScore, revLongScore) >= longMinScore) or (revLongTrig and revLongScore >= longMinScore))
+        side := 1
+        isRev := revLongTrig and (not longTrig or revLongScore > longScore)
+        sigName := isRev ? "KSC REV LONG " : "KSC LONG "
+        sigScore := isRev ? revLongScore : math.max(longScore, revLongScore)
+        float baseL = useBos and not na(bullSweepLow) ? math.min(bullSweepLow, lowestStop) : lowestStop
+        s := baseL - bufferTicks * syminfo.mintick
+    else if (shortTrig and math.max(shortScore, revShortScore) >= shortMinScore) or (revShortTrig and revShortScore >= shortMinScore)
+        side := -1
+        isRev := revShortTrig and (not shortTrig or revShortScore > shortScore)
+        sigName := isRev ? "KSC REV SHORT " : "KSC SHORT "
+        sigScore := isRev ? revShortScore : math.max(shortScore, revShortScore)
+        float baseH = useBos and not na(bearSweepHigh) ? math.max(bearSweepHigh, highestStop) : highestStop
+        s := baseH + bufferTicks * syminfo.mintick
+    else if allowLongs and contLongTrig and contLongScore >= longMinScore
+        side := 1
+        sigName := "KSC CONT LONG "
+        sigScore := contLongScore
+        s := math.min(lowestStop, bFd) - bufferTicks * syminfo.mintick
+        bullLeg := false
+    else if contShortTrig and contShortScore >= shortMinScore
+        side := -1
+        sigName := "KSC CONT SHORT "
+        sigScore := contShortScore
+        s := math.max(highestStop, sFd) + bufferTicks * syminfo.mintick
+        bearLeg := false
+    float sniperTgt = na
+    if side != 0 and useSniper and not isTdEntry
+        // Target = first fib extension past the leg high/low (where the stops above/below the leg rest)
+        float tgtS = side == 1 ? bHi - bR * fibX1 : sLo + sR * fibX1
+        float rS = side == 1 ? ePrice - s : s - ePrice
+        if rS <= 0 or na(tgtS) or (side == 1 ? tgtS - ePrice : ePrice - tgtS) < sniperMinRR * rS
+            sniperSkipped += 1
+            side := 0
+        else
+            sniperTgt := tgtS
+    if side != 0 and ((side == 1 and conflictLong) or (side == -1 and conflictShort))
+        conflictBlocked += 1
+        side := 0
+    bool fRmOk = true
+    bool fPdOk = true
+    bool fSwOk = true
+    bool fBaOk = true
+    bool fBnOk = true
+    bool fTmOk = true
+    bool fCiOk = false
+    int engNow = 0
+    bool fChOk = false
+    if side != 0
+        float rF = side == 1 ? ePrice - s : s - ePrice
+        float tgtF = side == 1 ? upTgt : dnTgt
+        fRmOk := na(tgtF) or rF <= 0 or (side == 1 ? tgtF - ePrice : ePrice - tgtF) >= fRoomR * rF
+        fPdOk := na(dayEq) or (side == 1 ? ePrice <= dayEq : ePrice >= dayEq)
+        int swB = side == 1 ? lqLoSwBar : lqHiSwBar
+        fSwOk := not na(swB) and bar_index - swB <= fSweepW
+        fBaOk := bias == side
+        fBnOk := bias != -side
+        fTmOk := inKZ
+        fCiOk := side == 1 ? (not na(lastCiUBar) and bar_index - lastCiUBar <= 20 and ciDir == 1) : (not na(lastCiDBar) and bar_index - lastCiDBar <= 20 and ciDir == -1)
+        fChOk := side == 1 ? (not na(lastChUBar) and bar_index - lastChUBar <= 40 and msDir == 1) : (not na(lastChDBar) and bar_index - lastChDBar <= 40 and msDir == -1)
+        int engS = engScore(side, ePrice, s)
+        engNow := engS
+        if inNews or (onlyMine and not (inMyA or inMyN)) or (engMin > 0 and engS < engMin) or (fRoom and not fRmOk) or (fPD and not fPdOk) or (fSweep and not fSwOk) or (fBias and not fBaOk) or (fBiasNA and not fBnOk) or (fTime and not fTmOk)
+            side := 0
+    if side != 0
+        float r = side == 1 ? ePrice - s : s - ePrice
+        bool atOb = side == 1 ? obLongConf : obShortConf
+        if r > 0 and (not na(sniperTgt) or isTdEntry or (r <= maxStopAtr * refAtr and (maxStopPts <= 0 or r <= maxStopPts))) and (not requireOb or atOb)
+            dir := side
+            entry := ePrice
+            eScore := engNow
+            eDraw := side == 1 ? upTgt : dnTgt
+            stop := s
+            risk := r
+            float legExt = side == 1 ? bHi : sLo
+            t1 := not na(sniperTgt) ? (side == 1 ? math.max(legExt, ePrice + r) : math.min(legExt, ePrice - r)) : ePrice + side * targetR * r
+            t1R := (t1 - ePrice) * side / r
+            beDone := false
+            beLvl := side == 1 ? beUpLvl : beDnLvl
+            beName := side == 1 ? beUpNm : beDnNm
+            t1Hit := false
+            maxRunPts := 0.0
+            tradeIsSniper := not na(sniperTgt) or isTdEntry
+            entryBar := bar_index
+            if side == 1
+                lastLongSetupBar := bar_index
+            else
+                lastShortSetupBar := bar_index
+            dayTrades += 1
+            openIsRev := isRev
+            if isRev
+                revAll += 1
+                lastRevT := time
+                lastRevDir := side
+                lastRevR := na
+            if isRev and sigScore >= 6
+                revCount += 1
+            longSig := side == 1
+            shortSig := side == -1
+
+// Break-even check: price closed through the key level (or a new BOS printed in our favour)
+if beOn and dir != 0 and not beDone and not t1Hit and bar_index > entryBar and barstate.isconfirmed
+    bool beHit = dir == 1 ? ((not na(beLvl) and close > beLvl) or bullBos) : ((not na(beLvl) and close < beLvl) or bearBos)
+    if beHit
+        beDone := true
+        string why = (dir == 1 ? bullBos : bearBos) and not (dir == 1 ? close > nz(beLvl, 1e10) : close < nz(beLvl, -1e10)) ? "new BOS" : beName + " " + str.tostring(beLvl, format.mintick)
+        if beMove
+            stop := dir == 1 ? math.max(stop, entry) : math.min(stop, entry)
+
+if dir == 0 and canTrade and na(result)
+    if allowLongs and dispLongCond and dispLongScore >= longMinScore and na(pLong)
+        float st = bFvgBot - bufferTicks * syminfo.mintick
+        if bFvgTop - st > 0 and (maxStopPts <= 0 or bFvgTop - st <= maxStopPts)
+            pLong := bFvgTop
+            pLongStop := st
+            pLongBar := bar_index
+            newLimitLong := true
+    if dispShortCond and dispShortScore >= shortMinScore and na(pShort)
+        float st2 = sFvgTop + bufferTicks * syminfo.mintick
+        if st2 - sFvgBot > 0 and (maxStopPts <= 0 or st2 - sFvgBot <= maxStopPts)
+            pShort := sFvgBot
+            pShortStop := st2
+            pShortBar := bar_index
+            newLimitShort := true
+plotshape(newLimitLong, "Limit long placed", shape.circle, location.belowbar, color.new(color.teal, 0), size = size.tiny)
+plotshape(newLimitShort, "Limit short placed", shape.circle, location.abovebar, color.new(color.red, 0), size = size.tiny)
+
+
+bool eOpen = dir != 0 and entryBar == bar_index
+string eNm = str.contains(sigName, "SNIPER") ? "SNIPER" : str.contains(sigName, "TREND") ? "TREND" : str.contains(sigName, "OPEN") ? "NY OPEN" : "ENGINE"
+grpSH = "SHIFT (CDX-style swing entries)"
+shOn   = input.bool(true, "SHIFT: trade the first close through the last swing against the move (trend change), stop past the swing that made the turn", group = grpSH)
+shPv   = input.int(5, "SHIFT swing size (bars each side)", minval = 2, group = grpSH)
+shCont = input.bool(true, "SHIFT: also take same-direction breaks when the 5m trend agrees", group = grpSH)
+shSwp  = input.bool(true, "SHIFT: trend-change entries need a liquidity sweep first (the turn low/high ran a prior swing low/high, like CDX SWEEP)", group = grpSH)
+shEarly = input.bool(true, "SHIFT early entry: after a sweep (a wick through a swing high/low that closes back inside), take the first strong candle that makes a lower high / higher low; stop just past the sweep. The break-of-structure entry stays as the backup", group = grpSH)
+shBody = input.float(0.5, "SHIFT: break candle must close strong (body as share of its range)", minval = 0.0, maxval = 1.0, step = 0.05, group = grpSH)
+f_shift(int pv, float bd, bool sw) =>
+    float ph = ta.pivothigh(high, pv, pv)
+    float pl = ta.pivotlow(low, pv, pv)
+    var float hP = na
+    var float lP = na
+    var int hB = na
+    var int lB = na
+    var int sd = 0
+    var float hA = na
+    var float hZ = na
+    var float lA = na
+    var float lZ = na
+    if not na(ph)
+        hP := ph
+        hB := bar_index - pv
+        hZ := hA
+        hA := ph
+    if not na(pl)
+        lP := pl
+        lB := bar_index - pv
+        lZ := lA
+        lA := pl
+    float rg = math.max(high - low, syminfo.mintick)
+    bool upX = barstate.isconfirmed and not na(hP) and close > hP and close - open >= bd * rg
+    bool dnX = barstate.isconfirmed and not na(lP) and close < lP and open - close >= bd * rg
+    int prev = sd
+    float sL = na
+    float sS = na
+    if upX
+        float m = low
+        for k = 0 to math.min(300, bar_index - hB)
+            m := math.min(m, low[k])
+        sL := m - 2 * syminfo.mintick
+        float rf = m < nz(lA) - syminfo.mintick ? lA : lZ
+        if sw and sd != 1 and not (not na(rf) and m < rf)
+            upX := false
+        hP := na
+        sd := upX ? 1 : sd
+    if dnX
+        float m2 = high
+        for k = 0 to math.min(300, bar_index - lB)
+            m2 := math.max(m2, high[k])
+        sS := m2 + 2 * syminfo.mintick
+        float rf2 = m2 > nz(hA) + syminfo.mintick ? hA : hZ
+        if sw and sd != -1 and not (not na(rf2) and m2 > rf2)
+            dnX := false
+        lP := na
+        sd := dnX ? -1 : sd
+    var float swH = na
+    var int swHb = na
+    var float swL = na
+    var int swLb = na
+    var float swHl = na
+    var float swLh = na
+    float hi60 = ta.highest(high, 60)[1]
+    float lo60 = ta.lowest(low, 60)[1]
+    if barstate.isconfirmed and not na(hA) and high > hA and high >= hi60 and close < hA and (na(swH) or high > swH)
+        swH := high
+        swHb := bar_index
+        swHl := low
+    if barstate.isconfirmed and not na(lA) and low < lA and low <= lo60 and close > lA and (na(swL) or low < swL)
+        swL := low
+        swLb := bar_index
+        swLh := high
+    if not na(swH) and (close > swH or bar_index - swHb > 20)
+        swH := na
+    if not na(swL) and (close < swL or bar_index - swLb > 20)
+        swL := na
+    bool eS = barstate.isconfirmed and not dnX and sd != -1 and not na(swH) and bar_index > swHb and high < swH and open - close >= bd * rg and close < swHl
+    bool eL = barstate.isconfirmed and not upX and sd != 1 and not na(swL) and bar_index > swLb and low > swL and close - open >= bd * rg and close > swLh
+    float eSS = eS ? swH + 2 * syminfo.mintick : na
+    float eSL = eL ? swL - 2 * syminfo.mintick : na
+    if eS
+        swH := na
+        sd := -1
+    if eL
+        swL := na
+        sd := 1
+    [upX, dnX, sL, sS, prev, eL, eS, eSL, eSS]
+[shUp, shDn, shSL, shSS, shPrev, shEL, shES, shESL, shESS] = f_shift(timeframe.in_seconds() < 30 ? shPv * 2 : shPv, shBody, shSwp)
+bool shEU = shOn and shEarly and shEL
+bool shED = shOn and shEarly and shES
+bool shL = shEU or shOn and shUp and (timeframe.in_seconds() >= 30 or htL or shPrev != 1) and (shPrev != 1 or (shCont and nz(rn5D) == 1))
+bool shS = shED or shOn and shDn and (timeframe.in_seconds() >= 30 or htS or shPrev != -1) and (shPrev != -1 or (shCont and nz(rn5D) == -1))
+bool qExtra = qCD and qMore and shOn and not shL and not shS and (qPullL or qPullS)
+float qShL = qExtra ? math.min(low, low[1]) - 2 * syminfo.mintick : shEU ? shESL : shSL
+float qShS = qExtra ? math.max(high, high[1]) + 2 * syminfo.mintick : shED ? shESS : shSS
+string qWhy = qExtra ? "\nConfirmed pullback with higher and lower timeframe support" : shEU or shED ? "\nEarly turn after a sweep" : "\nConfirmed swing break"
+grpZN = "ZONE (V3-style pullback into demand / supply)"
+znOn   = input.bool(true, "ZONE: in a trend, buy the first pullback into the demand zone that launched the last break of structure (sell the supply zone in a downtrend); stop just past the zone", group = grpZN)
+znDraw = input.bool(true, "ZONE: draw the demand / supply zone boxes (extend right until used or broken)", group = grpZN)
+zn15   = input.bool(false, "ZONE: also on charts under 30s (tested: lost R on 15s, made R on 30s and 1m)", group = grpZN)
+znTdo  = input.bool(true, "ZONE: longs only above the true day open (NY midnight), shorts only below", group = grpZN)
+f_zone(float bd, bool bU, bool bD, float pLo, float pHi, float gm, float at, bool dw) =>
+    var box zBx = na
+    var line zMl = na
+    var box uBx = na
+    var line uMl = na
+    var float zT = na
+    var float zB = na
+    var bool zOut = false
+    var float uT = na
+    var float uB = na
+    var bool uOut = false
+    var float tdo = na
+    int nyH = hour(time, "America/New_York")
+    if nyH == 0 and nz(nyH[1], -1) != 0
+        tdo := open
+    if barstate.isconfirmed and bU and not na(pLo)
+        int kk = 0
+        for k = 0 to 300
+            if low[k] <= pLo
+                zB := low[k]
+                zT := math.max(math.max(open[k], close[k]), low[k] + 0.3 * at)
+                kk := k
+                break
+        zOut := false
+        if dw
+            if not na(zBx)
+                box.set_extend(zBx, extend.none)
+                box.set_right(zBx, bar_index)
+                line.set_extend(zMl, extend.none)
+                line.set_x2(zMl, bar_index)
+            zBx := box.new(bar_index - kk, zT, bar_index, zB, border_color = color.new(#4db6ac, 30), bgcolor = color.new(#4db6ac, 82), extend = extend.right)
+            zMl := line.new(bar_index - kk, (zT + zB) / 2, bar_index, (zT + zB) / 2, color = color.new(#4db6ac, 30), style = line.style_dashed, extend = extend.right)
+    if barstate.isconfirmed and bD and not na(pHi)
+        int kk2 = 0
+        for k = 0 to 300
+            if high[k] >= pHi
+                uT := high[k]
+                uB := math.min(math.min(open[k], close[k]), high[k] - 0.3 * at)
+                kk2 := k
+                break
+        uOut := false
+        if dw
+            if not na(uBx)
+                box.set_extend(uBx, extend.none)
+                box.set_right(uBx, bar_index)
+                line.set_extend(uMl, extend.none)
+                line.set_x2(uMl, bar_index)
+            uBx := box.new(bar_index - kk2, uT, bar_index, uB, border_color = color.new(#ef5350, 30), bgcolor = color.new(#ef5350, 82), extend = extend.right)
+            uMl := line.new(bar_index - kk2, (uT + uB) / 2, bar_index, (uT + uB) / 2, color = color.new(#ef5350, 30), style = line.style_dashed, extend = extend.right)
+    if not na(zT) and low > zT + 0.5 * at
+        zOut := true
+    if not na(uB) and high < uB - 0.5 * at
+        uOut := true
+    float rg = math.max(high - low, syminfo.mintick)
+    bool gL = barstate.isconfirmed and zOut and not na(zT) and low <= zT and close > zT and close - open >= bd * rg and gm > gm[1]
+    bool gS = barstate.isconfirmed and uOut and not na(uB) and high >= uB and close < uB and open - close >= bd * rg and gm < gm[1]
+    float sL = gL ? zB - 2 * syminfo.mintick : na
+    float sS = gS ? uT + 2 * syminfo.mintick : na
+    if gL or (not na(zB) and close < zB)
+        zT := na
+        zB := na
+        if not na(zBx)
+            box.set_extend(zBx, extend.none)
+            box.set_right(zBx, bar_index)
+            line.set_extend(zMl, extend.none)
+            line.set_x2(zMl, bar_index)
+            if not gL
+                box.set_bgcolor(zBx, color.new(color.gray, 88))
+            zBx := na
+    if gS or (not na(uT) and close > uT)
+        uT := na
+        uB := na
+        if not na(uBx)
+            box.set_extend(uBx, extend.none)
+            box.set_right(uBx, bar_index)
+            line.set_extend(uMl, extend.none)
+            line.set_x2(uMl, bar_index)
+            if not gS
+                box.set_bgcolor(uBx, color.new(color.gray, 88))
+            uBx := na
+    [gL, gS, sL, sS, tdo]
+[znL0, znS0, znSL, znSS, znTD] = f_zone(shBody, stBosUp, stBosDn, protLo, protHi, gsMid, stAtr, znDraw and znOn)
+bool znL = znOn and (zn15 or timeframe.in_seconds() >= 30) and znL0 and (not znTdo or na(znTD) or close > znTD)
+bool znS = znOn and (zn15 or timeframe.in_seconds() >= 30) and znS0 and (not znTdo or na(znTD) or close < znTD)
+// Five primary slots, then three continuation slots. One signal per slot, one position per mode and slot.
+var array<QPos> qPositions = array.new<QPos>()
+if barstate.isfirst
+    for i = 0 to 15
+        array.push(qPositions, QPos.new())
+    for i = 0 to 7
+        array.push(qSignals, QSignal.new())
+    qCfg.qProfile := qProfile
+    qCfg.qMode := qMode
+    qCfg.qAFilter := qAFilter
+    qCfg.qGuard := qGuard
+    qCfg.exTr := exTr
+    qCfg.qRoom := qRoom
+    qCfg.qPick := qPick
+    qCfg.qClock := qClock
+    qCfg.qRunClock := qRunClock
+    qCfg.qPad := qPad
+    qCfg.reBars := reBars
+    qCfg.minConf := minConf
+    qCfg.cfConf := cfConf
+    qCfg.zAway := zAway
+    qCfg.maxTrades := maxTrades
+    qCfg.lockLosses := lockLosses
+    qCfg.beR := beR
+    qCfg.candR := candR
+    qCfg.stCap := stCap
+    qCfg.minTgt := minTgt
+    qCfg.fRoomR := fRoomR
+    qCfg.tpAll := tpAll
+    qCfg.adOn := adOn
+    qCfg.sesLock := sesLock
+    qCfg.qCD := qCD
+    qCfg.qMore := qMore
+    qCfg.exOpp := exOpp
+    qCfg.qClean := qClean
+    qCfg.exBE := exBE
+    qCfg.qHTF := qHTF
+    qCfg.exWick := exWick
+    qCfg.exRev := exRev
+    qCfg.qHold := qHold
+    qCfg.beKey := beKey
+    qCfg.candTr := candTr
+    qCfg.biasOn := biasOn
+    qCfg.reOn := reOn
+    qCfg.qTime := qTime
+    qCfg.onlyMine := onlyMine
+    qCfg.fwdTest := fwdTest
+    qCfg.stOn := stOn
+    qCfg.zOn := zOn
+    qCfg.zStp := zStp
+    qCfg.fRoom := fRoom
+    qCfg.requireOb := requireOb
+    qCfg.qSkipZR := qSkipZR
+    qCfg.tpOn := tpOn
+    qCfg.tpEach := tpEach
+    qCfg.addColL := addColL
+    qCfg.addColS := addColS
+
+// Pure value parameters at the call site keep the raw model inputs outside the router.
+f_packQ(int idx, string nm, bool goL, bool goS, float slL, float slS, float goalR, string why, float goalPx, bool notifyQ) =>
+    QSignal dest = array.get(qSignals, idx)
+    dest.nm := nm
+    dest.goL := goL
+    dest.goS := goS
+    dest.stopL := slL
+    dest.stopS := slS
+    dest.targetR := goalR
+    dest.why := why
+    dest.targetPx := goalPx
+    dest.sendAlert := notifyQ
+    0
+f_lockedQ(int book, bool isAdd) =>
+    qCfg.sesLock and (array.get(qSessions, 2 + book) >= qCfg.lockLosses or (not isAdd and array.get(qSessions, book) >= qCfg.maxTrades))
+f_routeQ(int book) =>
+    bool active = book == qCfg.qPick
+    bool primLock = f_lockedQ(book, false)
+    bool addLock = f_lockedQ(book, true)
+    int offsetQ = book * 8
+    for slot = 0 to (qCfg.adOn ? 7 : 4)
+        QPos pos = array.get(qPositions, offsetQ + slot)
+        QSignal sig = array.get(qSignals, slot)
+        bool goL = sig.goL
+        bool goS = sig.goS
+        if slot == 3 and book == 0 and qBar.qExtra
+            goL := goL or qBar.qPullL
+            goS := goS or qBar.qPullS
+        if slot >= 5
+            // Evaluate after this mode's parent ran. A new entry cannot add on its own bar.
+            QPos parent = array.get(qPositions, offsetQ + slot - 5)
+            bool joinOK = parent.dr != 0 and parent.nb != bar_index
+            goL := joinOK and (slot != 6 or parent.dr == 1) and (goL or (parent.dr == 1 and qBar.joinL))
+            goS := joinOK and (slot != 6 or parent.dr == -1) and (goS or (parent.dr == -1 and qBar.joinS))
+        if pos.dr != 0 or goL or goS or pos.rSd != 0
+            trk(pos, book, slot, active, slot >= 5 ? addLock : primLock, sig, goL, goS)
+    0
+bool qResetDay = ta.change(time_tradingday) != 0
+if barstate.isconfirmed
+    if qResetDay
+        array.fill(qRows, 0.0, 68, 76)
+    qBar.bxDir := bxDir
+    qBar.qSwingAt := qSwingAt
+    qBar.cfL := cfL
+    qBar.cfS := cfS
+    qBar.ciDir := ciDir
+    qBar.lastCiUBar := lastCiUBar
+    qBar.lastCiDBar := lastCiDBar
+    qBar.msDir := msDir
+    qBar.rn5L := rn5L
+    qBar.rn5H := rn5H
+    qBar.srTrL := srTrL
+    qBar.srTrH := srTrH
+    qBar.atr := atr
+    qBar.cdL := cdL
+    qBar.cdH := cdH
+    qBar.protLo := protLo
+    qBar.protHi := protHi
+    qBar.qHL := qHL
+    qBar.qLH := qLH
+    qBar.stAtr := stAtr
+    qBar.zLv := zLv
+    qBar.zSv := zSv
+    qBar.zExL := zExL
+    qBar.zExS := zExS
+    qBar.qMajorH := qMajorH
+    qBar.qMajorL := qMajorL
+    qBar.upTgt := upTgt
+    qBar.dnTgt := dnTgt
+    qBar.dayEq := dayEq
+    qBar.rng := rng
+    qBar.vwapV := vwapV
+    qBar.qFlipDown := qFlipDown
+    qBar.qFlipUp := qFlipUp
+    qBar.qBOSUp := qBOSUp
+    qBar.qBOSDown := qBOSDown
+    qBar.qSwingNew := qSwingNew
+    qBar.stBosUp := stBosUp
+    qBar.stBosDn := stBosDn
+    qBar.inMyA := inMyA
+    qBar.inMyN := inMyN
+    qBar.inNews := inNews
+    qBar.srSessOk := srSessOk
+    qBar.obLongConf := obLongConf
+    qBar.obShortConf := obShortConf
+    qBar.rgBlk := rgBlk
+    qBar.inRg := inRg
+    qBar.bStrong := bStrong
+    qBar.extUp := extUp
+    qBar.extDn := extDn
+    qBar.qDxL := qDxL
+    qBar.qDxS := qDxS
+    qBar.qExtra := qExtra
+    qBar.qPullL := qPullL
+    qBar.qPullS := qPullS
+    qBar.joinL := htL and stBosUp
+    qBar.joinS := htS and stBosDn
+if barstate.isconfirmed
+    bool allAlerts = alMode == "Everything"
+    bool engL = eOpen and dir == 1 and bgL and htL
+    bool engS = eOpen and dir == -1 and bgS and htS
+    f_packQ(0, "SWEEP REV", srGoL and htL, srGoS and htS, srStL, srStS, srT1R, srWhy, float(na), allAlerts or alMode == "Sweep reversal + OTE A+")
+    f_packQ(1, otAp ? "OTE A+" : "OTE", otL, otS, otStL, otStS, mtT1R, otWhy, float(na), allAlerts or alMode == "All OTE" or otAp)
+    f_packQ(2, eNm, engL, engS, stop, stop, t1R, "", t1, allAlerts)
+    f_packQ(3, "SHIFT", shL, shS, qShL, qShS, mtT1R, qWhy, float(na), allAlerts)
+    f_packQ(4, "ZONE", znL, znS, znSL, znSS, mtT1R, " | Gaussian zone pullback", float(na), allAlerts)
+    if adOn
+        f_packQ(5, "SWEEP REV ADD", htL and srGoL, htS and srGoS, srStL, srStS, srT1R, srWhy, float(na), false)
+        f_packQ(6, "OTE ADD", htL and otL, htS and otS, otStL, otStS, mtT1R, "", float(na), false)
+        f_packQ(7, eNm + " ADD", engL, engS, stop, stop, math.max(1.0, nz(t1R, 1.0)), "", eOpen ? t1 : float(na), false)
+if barstate.isconfirmed
+    for book = 0 to 1
+        f_routeQ(book)
+var table proT = table.new(panelPos == "Top right" ? position.top_right : panelPos == "Bottom left" ? position.bottom_left : panelPos == "Top left" ? position.top_left : panelPos == "Middle right" ? position.middle_right : position.bottom_right, 6, 1, bgcolor = color.rgb(16, 20, 28), frame_color = color.rgb(60, 70, 85), frame_width = 1, border_color = color.rgb(16, 20, 28), border_width = 4)
+f_statQ(int k) => array.get(gStat, k)
+f_iQ(float v) => str.tostring(int(v))
+f_fmtQ(float v) => str.tostring(v, "0.00")
+f_avgQ(int num, int den) => f_statQ(den) > 0 ? f_fmtQ(f_statQ(num) / f_statQ(den)) : "-"
+f_pctQ(float w, float n) => n > 0 ? str.tostring(100 * w / n, "0.0") + "%" : "-"
+f_qn(int k) => f_iQ(array.get(qCuts, k))
+f_numQ(int k) => f_iQ(f_statQ(k))
+f_wblQ(int row) =>
+    float w = f_cellQ(row, 1)
+    float l = f_cellQ(row, 2)
+    f_iQ(w) + "/" + f_iQ(f_cellQ(row, 0) - w - l) + "/" + f_iQ(l)
+f_pro() =>
+    int liveL = 0
+    int liveS = 0
+    int liveR = 0
+    for i = 0 to 7
+        QPos p = array.get(qPositions, 8 * qPick + i)
+        if p.dr != 0 and not p.lk
+            liveL += p.dr == 1 ? 1 : 0
+            liveS += p.dr == -1 ? 1 : 0
+            liveR += p.hit ? 1 : 0
+    string stateQ = liveL + liveS == 0 ? "Scanning" : "Long " + f_iQ(liveL) + " | Short " + f_iQ(liveS) + " | Run " + f_iQ(liveR)
+    stateQ += (f_lockedQ(qPick, false) ? " | LOCKED" : "") + (gexStale ? " | GEX STALE" : "")
+    stateQ += biasOn ? " | " + (bxDir == 1 ? "BULL" : bxDir == -1 ? "BEAR" : "MIXED") + (inRg ? " RG" : "") : ""
+    table.cell(proT, 0, 0, "KSC " + qProfile, text_color = color.white)
+    table.cell(proT, 1, 0, stateQ, text_color = liveL > 0 ? color.teal : liveS > 0 ? color.red : color.silver)
+    table.cell(proT, 2, 0, "Today W/BE/L " + f_wblQ(17), text_color = color.white)
+    table.cell(proT, 3, 0, f_pctQ(f_cellQ(17, 1), f_cellQ(17, 0)), text_color = color.silver)
+    table.cell(proT, 4, 0, f_fmtQ(f_cellQ(17, 3)) + "R", text_color = color.white)
+    table.cell(proT, 5, 0, "Adds " + f_wblQ(18) + " " + f_fmtQ(f_cellQ(18, 3)) + "R", text_color = color.silver)
+    0
+if barstate.islast and pro
+    f_pro()
+qFont = qSmall ? size.tiny : size.small
+var table mdT = table.new(panelPos == "Middle right" ? position.middle_left : position.middle_right, 7, 31, bgcolor = color.rgb(16, 20, 28), frame_color = color.rgb(60, 70, 85), frame_width = 1, border_color = color.rgb(16, 20, 28), border_width = 1)
+f_mr(int row, string nm) =>
+    float n = f_cellQ(row, 0)
+    float w = f_cellQ(row, 1)
+    float l = f_cellQ(row, 2)
+    float rs = f_cellQ(row, 3)
+    color c = rs > 0 ? color.rgb(60, 204, 151) : rs < 0 ? color.rgb(241, 105, 111) : color.silver
+    color bg = row == 14 + qPick ? color.rgb(39, 65, 88) : row == 7 or row == 12 ? color.rgb(32, 39, 55) : color.rgb(16, 20, 28)
+    array<string> fields = array.from(nm, f_iQ(n), f_wblQ(row), f_pctQ(w, n), f_pctQ(w, w + l), n > 0 ? f_fmtQ(rs) : "-", n > 0 ? f_fmtQ(rs / n) : "-")
+    for i = 0 to 6
+        table.cell(mdT, i, row, array.get(fields, i), text_color = i < 3 ? color.white : c, text_size = qFont, bgcolor = bg, text_halign = i == 0 ? text.align_left : text.align_center)
+    0
+f_barQ(int row, string txt) =>
+    table.cell(mdT, 0, row, txt, text_color = color.silver, text_size = qFont, text_halign = text.align_left)
+if barstate.isfirst
+    for i = 17 to 30
+        table.merge_cells(mdT, 0, i, 6, i)
+if barstate.islast and pro and showMdl
+    array<string> namesQ = array.from("MODEL", "SWEEP REV", "OTE", "ENGINE", qCD and qPick == 0 and qMore ? "SHIFT+DX" : "SHIFT", "ZONE", "ADDS", "ALL", "RANGE", "CONFLICT", "AT LEVEL", "AWAY", "MAIN", qCD and qPick == 0 and qMore ? "DX subset" : "ZONE x RG", "Scalp", "A+", "NON-RANGE")
+    for i = 0 to 6
+        table.cell(mdT, i, 0, array.get(array.from(qProfile, "N", "W/BE/L", "W/ALL", "W/DEC", "R", "AVG R"), i), text_color = color.aqua, text_size = qFont)
+    for i = 1 to 16
+        f_mr(i, array.get(namesQ, i))
+    if qAudit
+        string span = str.format_time(qFirst, "yy-MM-dd HH:mm", tz) + " to " + (na(qLast) ? "-" : str.format_time(qLast, "yy-MM-dd HH:mm", tz))
+        f_barQ(17, f_iQ(qBars) + " bars | " + span + " ET")
+        f_barQ(18, qProfile + " | " + (qPick == 0 ? qMode : qAFilter) + " | " + qRoom + " | " + exTr + (qClean ? " solo" : ""))
+        f_barQ(19, "Avg W " + f_avgQ(13, 18) + "R | abs L " + f_avgQ(19, 14) + "R | loss SL " + f_avgQ(17, 14) + "pt | MFE " + f_avgQ(16, 14) + "R | >=.5 " + f_numQ(15) + "/" + f_numQ(14))
+        f_barQ(20, "Runners " + f_numQ(20) + " | peak " + f_avgQ(25, 20) + "R | exit " + f_avgQ(21, 20) + "R | give-back " + f_avgQ(26, 20) + "R")
+        f_barQ(21, "Hit TP1 trades " + f_fmtQ(f_statQ(27)) + "R | rest " + f_fmtQ(f_statQ(61)) + "R | peak 2R+ " + f_numQ(28) + " / 3R+ " + f_numQ(29))
+        f_barQ(22, "Run exits | initial " + f_numQ(30) + " | TP1 guard " + f_numQ(31) + " | BOS " + f_numQ(41) + " | early " + f_numQ(42) + " | chart " + f_numQ(32))
+        f_barQ(23, "1m " + f_numQ(33) + " | bias " + f_numQ(34) + " | HL/LH " + f_numQ(35) + " | roll " + f_numQ(36) + " | wick " + f_numQ(37) + " | flip " + f_numQ(38) + " | opp " + f_numQ(39) + " | time " + f_numQ(40))
+        f_barQ(24, "Scratch | BOS " + f_numQ(54) + " | early " + f_numQ(55) + " | chart " + f_numQ(45) + " | 1m/bias " + f_iQ(f_statQ(46) + f_statQ(47)) + " | other " + f_iQ(f_cellQ(7, 0) - f_cellQ(7, 1) - f_cellQ(7, 2) - f_statQ(54) - f_statQ(55) - f_statQ(45) - f_statQ(46) - f_statQ(47)))
+        f_barQ(25, beR > 0 ? "Live close BE " + f_fmtQ(beR) + "R" : "BE .50 close replay | saves " + f_numQ(22) + " | wins cut " + f_numQ(23) + " | delta " + f_fmtQ(f_statQ(24)) + "R")
+        f_barQ(26, qGuard != "Off" ? "Live .50 touch | " + qGuard : "Half risk .50 touch replay | better " + f_numQ(56) + " | worse " + f_numQ(57) + " | delta " + f_fmtQ(f_statQ(58)) + "R")
+        f_barQ(27, "Time exits | ENGINE internal " + f_iQ(qEngineTimers) + " | scored pre-TP1 " + f_numQ(59) + " (" + f_fmtQ(f_statQ(60)) + "R) | runners " + f_numQ(40))
+        f_barQ(28, "First veto | busy " + f_qn(0) + " | lock " + f_qn(1) + " | hours " + f_qn(2) + " | news " + f_qn(3))
+        f_barQ(29, "Risk/range " + f_qn(4) + " | score " + f_qn(5) + " | entry " + f_qn(6) + " | room " + f_qn(7) + " | in " + f_qn(8))
+        f_barQ(30, "OTE touch/reclaim/ready " + f_qn(9) + "/" + f_qn(10) + "/" + f_qn(11) + " | TF/time/chop/room/core/HT " + f_qn(12) + "/" + f_qn(13) + "/" + f_qn(14) + "/" + f_qn(15) + "/" + f_qn(16) + "/" + f_qn(17))
+f_gexBoxes() =>
+    var array<float> gLv = array.new<float>()
+    var array<int> gSd = array.new<int>()
+    var array<box> gBx = array.new<box>()
+    if barstate.isfirst and gexOn and not gexStale
+        for k = 0 to 1
+            for t in str.split(k == 0 ? gxBear : gxBull, ",")
+                float v = str.tonumber(str.trim(t))
+                if not na(v) and v > 0
+                    array.push(gLv, v)
+                    array.push(gSd, k == 0 ? -1 : 1)
+                    array.push(gBx, box.new(bar_index, v + gxHalf, bar_index + 1, v - gxHalf, extend = extend.both, text_color = color.white, text_size = size.small, text_halign = text.align_right))
+    if array.size(gLv) > 0
+        for i = 0 to array.size(gLv) - 1
+            float v = array.get(gLv, i)
+            int sd = array.get(gSd, i)
+            if barstate.isconfirmed
+                if sd == -1 and close > v + gxHalf
+                    sd := 1
+                else if sd == 1 and close < v - gxHalf
+                    sd := -1
+                array.set(gSd, i, sd)
+            color c = sd == 1 ? color.rgb(41, 98, 255) : color.rgb(235, 60, 80)
+            box.set_border_color(array.get(gBx, i), color.new(c, 10))
+            box.set_bgcolor(array.get(gBx, i), color.new(c, 70))
+            box.set_text(array.get(gBx, i), "GEX " + str.tostring(v, format.mintick) + (sd == 1 ? " bullish" : " bearish"))
+    0
+f_gexBoxes()
+// ───────── Plots ─────────
+full = not cleanMode
+plot(full ? emaFast : na, "Fast EMA", color = color.new(color.aqua, 40))
+plot(full ? emaSlow : na, "Slow EMA", color = color.new(color.orange, 40))
+plotshape(full and bullSweep, "Bull sweep", shape.triangleup, location.belowbar, color.new(color.teal, 50), size = size.tiny)
+plotshape(full and bearSweep, "Bear sweep", shape.triangledown, location.abovebar, color.new(color.red, 50), size = size.tiny)
+bgcolor(full and not sessOk ? color.new(color.gray, 92) : na, title = "Outside trade sessions")
+
